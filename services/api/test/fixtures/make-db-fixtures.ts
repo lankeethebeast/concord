@@ -193,6 +193,12 @@ build(join(outDir, "org-v14.db"), ORG_MIGRATIONS.slice(0, 14), (db) => {
     VALUES ('usd-mainnet', '1000', 2, 5, 0, NULL, 0, 1, 0, '2024-01-02T00:00:00Z')`);
 });
 
+build(join(outDir, "org-v15.db"), ORG_MIGRATIONS.slice(0, 15), (db) => {
+  db.exec("INSERT INTO meta (key, value) VALUES ('fixture', 'org-v15')");
+  db.exec(`INSERT INTO assets (id, network, code, issuer, name, decimals, start_mode, state, archived_at, created_at)
+    VALUES ('usd-mainnet', 'mainnet', 'USD', 'GISSUER1', 'US Dollar', 7, 'baseline', 'ready', '2024-02-01T00:00:00Z', '2024-01-01T00:00:00Z')`);
+});
+
 build(join(outDir, "control-v1.db"), CONTROL_MIGRATIONS.slice(0, 1), (db) => {
   db.exec(`INSERT INTO users (id, email, name, email_verified, created_at)
     VALUES ('u1', 'alice@example.org', 'Alice', 1, '2024-01-01T00:00:00Z')`);

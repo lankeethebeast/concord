@@ -166,6 +166,21 @@ describe("databases written by earlier builds", () => {
     });
   });
 
+  it("leaves every asset of a v14 workspace database active", () => {
+    upgraded("org-v14.db", ORG_MIGRATIONS, (db) => {
+      expect(db.get("SELECT archived_at FROM assets WHERE id = 'usd-mainnet'")).toEqual({ archived_at: null });
+    });
+  });
+
+  it("opens the v15 workspace database and keeps its archived asset", () => {
+    upgraded("org-v15.db", ORG_MIGRATIONS, (db) => {
+      expect(db.get<{ value: string }>("SELECT value FROM meta WHERE key = 'fixture'")?.value).toBe("org-v15");
+      expect(db.get("SELECT archived_at FROM assets WHERE id = 'usd-mainnet'")).toEqual({
+        archived_at: "2024-02-01T00:00:00Z",
+      });
+    });
+  });
+
   it("opens the v1 control database with the current migrations and keeps its rows", () => {
     upgraded("control-v1.db", CONTROL_MIGRATIONS, (db) => {
       expect(db.get<{ name: string }>("SELECT name FROM users WHERE id = 'u1'")?.name).toBe("Alice");

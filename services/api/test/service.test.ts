@@ -2473,6 +2473,118 @@ describe("Concord", () => {
     }
   });
 
+  describe("archived assets", () => {
+    it("keeps an archived asset's history and books readable but refuses every change", async () => {
+      await concord.sync("FUND");
+      // A holds 90 on chain; the register's 80 leaves a break to try to sign off.
+      concord.importRegister("FUND", { csv: `holder_id,account,units\nA,${h1},80\nB,${h2},55\n`, asOf: at(40) });
+      const run = await concord.reconcile("FUND");
+      expect(run.breaks.length).toBeGreaterThan(0);
+      concord.importJournal("FUND", `ref,date,type,from_account,to_account,units\nJ1,${at(3)},issue,,${h1},100\n`);
+      concord.importInstructions("FUND", `ref,type,account,units,issued_at\nI1,freeze,${h2},,${at(19)}\n`);
+      const supply = concord.holdings("FUND").supply;
+      const events = concord.events("FUND").length;
+      const breaksCsv = concord.exportCsv("FUND", "breaks");
+
+      const archived = await concord.archiveAsset("FUND");
+      expect(archived.archivedAt).toEqual(expect.any(String));
+      // Archiving twice keeps the first time.
+      expect((await concord.archiveAsset("FUND")).archivedAt).toBe(archived.archivedAt);
+
+      // Readable: history, books, runs and exports.
+      expect(concord.holdings("FUND").supply).toBe(supply);
+      expect(concord.events("FUND")).toHaveLength(events);
+      expect(concord.registers("FUND")).toHaveLength(1);
+      expect(concord.runs("FUND")[0]).toMatchObject({ id: run.id });
+      expect(concord.journalEntries("FUND")).toHaveLength(1);
+      expect(concord.instructionList("FUND")).toHaveLength(1);
+      expect(concord.exportCsv("FUND", "breaks")).toBe(breaksCsv);
+
+      // Read-only: every change is refused and nothing moves.
+      const readOnly = /archived and read-only/;
+      expect(() => concord.importRegister("FUND", { csv: `holder_id,account,units\nA,${h1},1\n`, asOf: at(50) })).toThrow(readOnly);
+      expect(() => concord.importJournal("FUND", `ref,date,type,from_account,to_account,units\nJ2,${at(3)},issue,,${h1},1\n`)).toThrow(readOnly);
+      expect(() => concord.importInstructions("FUND", `ref,type,account,units,issued_at\nI2,freeze,${h1},,${at(19)}\n`)).toThrow(readOnly);
+      expect(() => concord.deleteRegister("FUND", 1)).toThrow(readOnly);
+      expect(() => concord.deleteJournalEntry("FUND", "J1")).toThrow(readOnly);
+      expect(() => concord.deleteInstruction("FUND", "I1")).toThrow(readOnly);
+      expect(() => concord.updateAsset("FUND", { name: "Renamed" })).toThrow(readOnly);
+      const brk = run.breaks[0]!;
+      expect(() =>
+        concord.setNote("FUND", "recon", brk.key, { status: "acknowledged", note: "seen", fingerprint: brk.fingerprint }),
+      ).toThrow(readOnly);
+      expect(() => concord.assignBreak("FUND", "recon", brk.key, { id: "u1", label: "Ann" })).toThrow(readOnly);
+      await expect(concord.reconcile("FUND")).rejects.toThrow(readOnly);
+      await expect(concord.rebuild("FUND")).rejects.toThrow(readOnly);
+      expect(concord.registers("FUND")).toHaveLength(1);
+      expect(concord.runs("FUND")).toHaveLength(1);
+      expect(concord.journalEntries("FUND")).toHaveLength(1);
+      expect(concord.instructionList("FUND")).toHaveLength(1);
+      expect(concord.asset("FUND").name).toBe(archived.name);
+    });
+
+    it("is not indexed while archived and is outside the watch limit", async () => {
+      await concord.sync("FUND");
+      const before = concord.quotaAssetCount();
+      await concord.archiveAsset("FUND");
+      expect(concord.quotaAssetCount()).toBe(before - 1);
+
+      chain.advance(20);
+      chain.push(assetId, "mint", 110, { to: h3, amount: u(7) });
+      chain.calls = 0;
+      expect(await concord.syncAll()).not.toHaveProperty(assetId);
+      expect(chain.calls).toBe(0);
+      expect(() => concord.sync("FUND")).toThrow(/archived; unarchive it to resume indexing/);
+      expect(concord.events("FUND", { address: h3 })).toHaveLength(0);
+
+      // Unarchiving resumes indexing from where it stopped and counts against the limit again.
+      const resumed = await concord.unarchiveAsset("FUND");
+      expect(resumed.archivedAt).toBeUndefined();
+      expect(resumed.syncError).toBeUndefined();
+      expect(concord.quotaAssetCount()).toBe(before);
+      expect(concord.events("FUND", { address: h3 })).toHaveLength(1);
+      expect(() => concord.updateAsset("FUND", { name: "Renamed" })).not.toThrow();
+    });
+
+    it("shows the existing gap message when unarchived after a pause longer than the network keeps events", async () => {
+      await concord.sync("FUND");
+      await concord.archiveAsset("FUND");
+      chain.latest = 500_000;
+      chain.oldest = 400_000;
+      await concord.syncAll();
+
+      const resumed = await concord.unarchiveAsset("FUND");
+      expect(resumed.archivedAt).toBeUndefined();
+      expect(resumed.syncError).toMatch(/longer than the network keeps events/);
+      expect(resumed.syncError).toMatch(/Rebuild this asset/);
+    });
+
+    it("archives and unarchives over the API, owners only, within the watch limit", async () => {
+      const h = harness({ maxAssetsPerOrg: 1 });
+      const owner = await new Client(h.app).signUp("archive@example.test", "Archive Org", "Ola");
+      const first = await owner.json<{ id: string }>("/api/assets", {
+        body: { network: "testnet", asset: `ARCH:${key()}`, fromLedger: 1 },
+      });
+      const archived = await owner.json<{ archivedAt: string | null }>(`/api/assets/${first.id}/archive`, { body: {} });
+      expect(archived.archivedAt).toEqual(expect.any(String));
+      expect((await owner.call(`/api/assets/${first.id}/sync`, { body: {} })).status).toBe(400);
+      expect((await owner.call(`/api/assets/${first.id}`, { method: "PATCH", body: { name: "x" } })).status).toBe(400);
+
+      // The archived asset frees its place under the limit...
+      const second = await owner.json<{ id: string }>("/api/assets", {
+        body: { network: "testnet", asset: `LIVE:${key()}`, fromLedger: 1 },
+      });
+      // ...so it cannot come back while the workspace is full.
+      const full = await owner.call(`/api/assets/${first.id}/unarchive`, { body: {} });
+      expect(full.status).toBe(400);
+      expect(await full.text()).toMatch(/Stop watching one to unarchive this one/);
+
+      await owner.json(`/api/assets/${second.id}`, { method: "DELETE" });
+      const back = await owner.json<{ archivedAt?: string }>(`/api/assets/${first.id}/unarchive`, { body: {} });
+      expect(back.archivedAt).toBeUndefined();
+    });
+  });
+
   it("reports a gap instead of indexing across it", async () => {
     await concord.sync("FUND");
     chain.latest = 500_000;

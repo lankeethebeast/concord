@@ -263,6 +263,10 @@ CREATE TABLE asset_stats (
   updated_at TEXT NOT NULL
 );
 `,
+  // v15: an archived asset keeps its history and books read-only and is no longer indexed; NULL means active
+  `
+ALTER TABLE assets ADD COLUMN archived_at TEXT;
+`,
 ];
 
 /** Identity: who may sign in, and which workspace each session is bound to. */

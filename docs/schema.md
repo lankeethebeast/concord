@@ -91,6 +91,7 @@ One row per watched asset.
 | `created_by` | TEXT, null | Label of the actor who started watching (`cli:<user>` or a session's person). |
 | `created_at` | TEXT | |
 | `flow_only` | INTEGER | `1` for a dividend's pay asset that Concord watched on its own so the payments can be seen (migration 11). Hidden from the asset list; watching it explicitly makes it a normal asset. |
+| `archived_at` | TEXT, null | When the asset was archived (migration 15). An archived asset is not indexed, does not count towards the watch limit, and its history, books, runs and exports stay readable but cannot be changed. `NULL` means active. |
 
 ### `events`
 

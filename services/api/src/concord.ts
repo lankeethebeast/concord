@@ -90,6 +90,8 @@ export interface AssetRecord {
   flowOnly?: boolean;
   /** Flag the latest register once it is older than this many days. Unset means the check is off. */
   registerMaxAgeDays?: number;
+  /** When the asset was archived: read-only, not indexed and outside the watch limit. */
+  archivedAt?: string;
   createdAt: string;
 }
 
@@ -506,6 +508,7 @@ function toAsset(row: Row): AssetRecord {
   if (row.sync_error_at) asset.syncErrorAt = String(row.sync_error_at);
   if (row.tolerance) asset.tolerance = String(row.tolerance);
   if (row.flow_only) asset.flowOnly = true;
+  if (row.archived_at) asset.archivedAt = String(row.archived_at);
   return asset;
 }
 
@@ -768,6 +771,15 @@ export class Concord {
     return toAsset(byCode[0]);
   }
 
+  /** The asset, refused when it is archived: an archived asset's books and history are read-only. */
+  private writable(ref: string): AssetRecord {
+    const asset = this.asset(ref);
+    if (asset.archivedAt) {
+      throw new Invalid(`asset ${asset.code} is archived and read-only; unarchive it to change it`);
+    }
+    return asset;
+  }
+
   assets(network?: NetworkName, options: { includeFlowOnly?: boolean } = {}): AssetRecord[] {
     const where = options.includeFlowOnly ? [] : ["flow_only = 0"];
     const params: string[] = [];
@@ -782,10 +794,11 @@ export class Concord {
   /**
    * Count assets consuming the workspace watch limit (`maxAssetsPerOrg`).
    * Assets still in initial `'indexing'` with a recorded `syncError` have never reached `'ready'`
-   * and are excluded so a failing deferred watch cannot lock up the workspace limit.
+   * and are excluded so a failing deferred watch cannot lock up the workspace limit. Archived
+   * assets are not indexed and are excluded too.
    */
   quotaAssetCount(): number {
-    return this.assets().filter((a) => a.state === "ready" || !a.syncError).length;
+    return this.assets().filter((a) => !a.archivedAt && (a.state === "ready" || !a.syncError)).length;
   }
 
   networkNames(): NetworkName[] {
@@ -992,7 +1005,7 @@ export class Concord {
       registerMaxAgeDays?: number | null;
     },
   ): AssetRecord {
-    const asset = this.asset(ref);
+    const asset = this.writable(ref);
     const name = label(patch.name, "name");
     let tolerance: string | null = asset.tolerance ?? null;
     if (patch.tolerance !== undefined) {
@@ -1045,12 +1058,45 @@ export class Concord {
   }
 
   /**
+   * Retire an asset without deleting it: indexing stops, it no longer counts towards the watch
+   * limit, and its history, books, runs and exports stay readable but cannot be changed.
+   */
+  async archiveAsset(ref: string): Promise<AssetRecord> {
+    const asset = this.asset(ref);
+    if (asset.archivedAt) return asset;
+    // A pass still running would go on writing events after the asset was archived.
+    await this.syncing.get(asset.id)?.catch(() => {});
+    this.db.write("UPDATE assets SET archived_at = ? WHERE id = ? AND archived_at IS NULL", now(), asset.id);
+    this.touch(asset.id);
+    return this.asset(asset.id);
+  }
+
+  /**
+   * Resume an archived asset. Indexing carries on from where it stopped; when the pause outlasted
+   * the events the network keeps, the pass fails with the usual gap message on the asset and a
+   * rebuild is the way out.
+   */
+  async unarchiveAsset(ref: string, options: { defer?: boolean } = {}): Promise<AssetRecord> {
+    const asset = this.asset(ref);
+    if (!asset.archivedAt) return asset;
+    this.db.write("UPDATE assets SET archived_at = NULL WHERE id = ?", asset.id);
+    this.touch(asset.id);
+    if (this.networks[asset.network]?.chain) {
+      const pass = this.sync(asset.id);
+      // A failed pass is recorded on the asset as its sync error, which is what the caller shows.
+      if (options.defer) void pass.catch(() => {});
+      else await pass.catch(() => {});
+    }
+    return this.asset(asset.id);
+  }
+
+  /**
    * Throw away the indexed history and start again from fresh opening balances. This is the way
    * out of a gap left by the indexer being down for longer than the RPC keeps events. Uploaded
    * books, past runs and sign-offs stay.
    */
   async rebuild(ref: string, options: { defer?: boolean } = {}): Promise<AssetRecord> {
-    const asset = this.asset(ref);
+    const asset = this.writable(ref);
     if (this.removing.has(asset.id)) throw new NotFound(`asset ${ref} is not watched`);
     await this.syncing.get(asset.id)?.catch(() => {});
     if (this.removing.has(asset.id)) throw new NotFound(`asset ${ref} is not watched`);
@@ -1083,6 +1129,9 @@ export class Concord {
   sync(ref: string, head?: ChainHead, options: { budgetMs?: number } = {}): Promise<SyncResult> {
     const asset = this.asset(ref);
     if (this.removing.has(asset.id)) throw new NotFound(`asset ${ref} is not watched`);
+    if (asset.archivedAt) {
+      throw new Invalid(`asset ${asset.code} is archived; unarchive it to resume indexing`);
+    }
     const running = this.syncing.get(asset.id);
     if (running) return running;
     const deadline = options.budgetMs ? this.clock() + options.budgetMs : undefined;
@@ -1102,7 +1151,8 @@ export class Concord {
     const budget = this.syncAssetBudgetMs > 0 ? { budgetMs: this.syncAssetBudgetMs } : {};
     await Promise.all(
       this.networkNames().map(async (network) => {
-        const assets = this.assets(network, { includeFlowOnly: true });
+        // Archived assets are not indexed until they are unarchived.
+        const assets = this.assets(network, { includeFlowOnly: true }).filter((a) => !a.archivedAt);
         if (assets.length === 0) return;
         // One look at the chain's range serves every asset on the network.
         const head = await this.networks[network]?.chain?.latestLedger().catch(() => undefined);
@@ -1508,7 +1558,7 @@ export class Concord {
   // ── register side ─────────────────────────────────────────────────────────
 
   importRegister(ref: string, input: { csv: string; asOf: string; source?: string }, actor?: Actor) {
-    const asset = this.asset(ref);
+    const asset = this.writable(ref);
     const asOf = isoTime(input.asOf, "asOf");
     if (Date.parse(asOf) > Date.now() + MAX_REGISTER_CLOCK_SKEW_MS) {
       throw new Invalid("asOf cannot be more than 5 minutes in the future");
@@ -1586,7 +1636,7 @@ export class Concord {
 
   /** Remove a register, its holder lines and every reconciliation run against it. */
   deleteRegister(ref: string, registerId: number): { runs: number } {
-    const asset = this.asset(ref);
+    const asset = this.writable(ref);
     const runs =
       this.db.get<{ count: number }>(
         "SELECT COUNT(*) AS count FROM runs WHERE register_id = ? AND asset_id = ?",
@@ -1695,7 +1745,7 @@ export class Concord {
     if (mode !== "merge" && mode !== "replace") {
       throw new Invalid("mode must be 'merge' or 'replace'");
     }
-    const asset = this.asset(ref);
+    const asset = this.writable(ref);
     let parsed;
     try {
       parsed = parseJournalCsv(csv, asset.decimals);
@@ -1841,7 +1891,7 @@ export class Concord {
 
   /** Remove a single journal entry by its ref. */
   deleteJournalEntry(ref: string, entryRef: string): void {
-    const asset = this.asset(ref);
+    const asset = this.writable(ref);
     const removed = this.db.write("DELETE FROM journal WHERE asset_id = ? AND ref = ?", asset.id, entryRef);
     if (removed === 0) throw new NotFound(`no such journal entry ${entryRef} for this asset`);
   }
@@ -1851,7 +1901,7 @@ export class Concord {
     if (mode !== "merge" && mode !== "replace") {
       throw new Invalid('mode must be "merge" or "replace"');
     }
-    const asset = this.asset(ref);
+    const asset = this.writable(ref);
     let parsed;
     try {
       parsed = parseInstructionsCsv(csv, asset.decimals);
@@ -1934,7 +1984,7 @@ export class Concord {
 
   /** Remove a single instruction by its ref. */
   deleteInstruction(ref: string, instructionRef: string): void {
-    const asset = this.asset(ref);
+    const asset = this.writable(ref);
     const removed = this.db.write("DELETE FROM instructions WHERE asset_id = ? AND ref = ?", asset.id, instructionRef);
     if (removed === 0) throw new NotFound(`no such instruction ${instructionRef} for this asset`);
   }
@@ -1944,7 +1994,7 @@ export class Concord {
   /** Reconcile one register (the latest by default) against chain state at its as-of time. */
   async reconcile(ref: string, registerId?: number, actor?: Actor) {
     const warnings: string[] = [];
-    await this.trySync(this.asset(ref), warnings);
+    await this.trySync(this.writable(ref), warnings);
     const asset = this.asset(ref);
     const reg = registerId
       ? this.db.get("SELECT * FROM registers WHERE id = ? AND asset_id = ?", registerId, asset.id)
@@ -2419,7 +2469,7 @@ ul { margin: 6px 0 0; padding-left: 20px; }
 
   /** Sign a break off, or reopen it. The author is whoever is acting, never what the caller says. */
   setNote(ref: string, scope: string, key: string, input: NoteInput, actor?: Actor) {
-    const asset = this.asset(ref);
+    const asset = this.writable(ref);
     if (!["open", "acknowledged", "resolved"].includes(input.status)) throw new Invalid("bad status");
     if (typeof input.note !== "string" && input.note !== undefined) throw new Invalid("note must be text");
     if (input.status !== "open" && !input.note?.trim()) throw new Invalid("a note is required to sign off a break");
@@ -2554,7 +2604,7 @@ ul { margin: 6px 0 0; padding-left: 20px; }
    * the workspace; this only records them beside the note, where every payload and the CSV read it.
    */
   assignBreak(ref: string, scope: string, key: string, assignee: Actor | null) {
-    const asset = this.asset(ref);
+    const asset = this.writable(ref);
     if (typeof key !== "string" || !key.trim() || key.length > 500) throw new Invalid("key must be short text");
     const brk = this.currentBreaks(asset.id, scope)?.find((b) => b.key === key);
     if (!brk) throw new NotFound(`no break ${key} in the current ${scope.split(":")[0]} results`);
@@ -2752,7 +2802,7 @@ ul { margin: 6px 0 0; padding-left: 20px; }
   }
 
   async createAction(ref: string, input: ActionInput, actor?: Actor) {
-    const asset = this.asset(ref);
+    const asset = this.writable(ref);
     const { recordTime, params, defaultTitle } = await this.validateAction(asset, input, actor);
     const title = label(input.label, "label") ?? defaultTitle;
     const id = this.db.insert(
@@ -2774,7 +2824,7 @@ ul { margin: 6px 0 0; padding-left: 20px; }
     if (row.snapshot) {
       throw new Invalid("already snapshotted");
     }
-    const asset = this.asset(String(row.asset_id));
+    const asset = this.writable(String(row.asset_id));
     const existingParams = JSON.parse(String(row.params)) as Record<string, unknown>;
     const oldType = String(row.type) as ActionType;
     const effectiveType = patch.type ?? oldType;
@@ -2942,8 +2992,9 @@ ul { margin: 6px 0 0; padding-left: 20px; }
   async reconcileAction(id: number, options: { sync?: boolean } = {}) {
     const row = this.db.get("SELECT * FROM actions WHERE id = ?", id);
     if (!row) throw new NotFound(`corporate action ${id} not found`);
-    // A voided action is history: it is never read from the chain or reconciled again.
-    if (row.voided_at) return this.action(id);
+    // A voided action is history: it is never read from the chain or reconciled again. So is
+    // every action of an archived asset until the asset is unarchived.
+    if (row.voided_at || this.asset(String(row.asset_id)).archivedAt) return this.action(id);
     const params = JSON.parse(String(row.params)) as Record<string, unknown>;
     const type = String(row.type) as ActionType;
     const warnings: string[] = [];
@@ -3228,6 +3279,7 @@ ul { margin: 6px 0 0; padding-left: 20px; }
   async deleteAction(id: number): Promise<void> {
     const row = this.db.get<{ id: number; asset_id: string }>("SELECT id, asset_id FROM actions WHERE id = ?", id);
     if (!row) throw new NotFound(`corporate action ${id} not found`);
+    this.writable(String(row.asset_id));
     this.db.tx(() => {
       this.db.write("DELETE FROM break_notes WHERE asset_id = ? AND scope = ?", String(row.asset_id), `action:${id}`);
       this.db.write("DELETE FROM actions WHERE id = ?", id);
@@ -3260,6 +3312,7 @@ ul { margin: 6px 0 0; padding-left: 20px; }
   async voidAction(id: number, reason: string, actor?: Actor): Promise<Awaited<ReturnType<typeof this.action>>> {
     const row = this.db.get("SELECT * FROM actions WHERE id = ?", id);
     if (!row) throw new NotFound(`corporate action ${id} not found`);
+    this.writable(String(row.asset_id));
     if (typeof reason !== "string" || !reason.trim()) {
       throw new Invalid("a reason is required to void a corporate action");
     }

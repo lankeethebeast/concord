@@ -267,6 +267,21 @@ export function createApi(tenants: Tenants, auth: Auth, options: ApiOptions): Ho
     await c.var.ws.unwatchAsset(id(c));
     return c.json({ ok: true });
   });
+  priv.post("/assets/:id/archive", async (c) => {
+    owner(c);
+    const { ws } = c.var;
+    return c.json(ws.assetSummary(await ws.archiveAsset(id(c))));
+  });
+  priv.post("/assets/:id/unarchive", async (c) => {
+    owner(c);
+    const { ws } = c.var;
+    // Unarchiving resumes indexing, so the asset counts towards the watch limit again.
+    if (ws.asset(id(c)).archivedAt && ws.quotaAssetCount() >= options.maxAssetsPerOrg) {
+      throw new Invalid(`A workspace can watch ${options.maxAssetsPerOrg} assets. Stop watching one to unarchive this one.`);
+    }
+    throttle(c, "sync", 60, 10 * 60_000);
+    return c.json(ws.assetSummary(await ws.unarchiveAsset(id(c), { defer: true })));
+  });
   priv.post("/assets/:id/sync", async (c) => {
     throttle(c, "sync", 60, 10 * 60_000);
     return c.json(await c.var.ws.sync(id(c)));
