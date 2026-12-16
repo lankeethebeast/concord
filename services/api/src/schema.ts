@@ -263,6 +263,21 @@ CREATE TABLE asset_stats (
   updated_at TEXT NOT NULL
 );
 `,
+  // v15: who imported, deleted, signed off and watched what. No foreign key on purpose: deleting
+  // an asset must leave its trail behind, so rows are never updated or cascaded away.
+  `
+CREATE TABLE activity (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at TEXT NOT NULL,
+  actor_id TEXT,
+  actor_label TEXT,
+  action TEXT NOT NULL,
+  asset_id TEXT,
+  subject TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX activity_asset ON activity (asset_id, id);
+`,
 ];
 
 /** Identity: who may sign in, and which workspace each session is bound to. */

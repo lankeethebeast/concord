@@ -53,6 +53,33 @@ export interface Actor {
   label: string;
 }
 
+/** The operations the workspace activity log records. */
+export type ActivityAction =
+  | "asset.watch"
+  | "asset.unwatch"
+  | "asset.rebuild"
+  | "register.import"
+  | "register.delete"
+  | "journal.import"
+  | "journal.delete"
+  | "instructions.import"
+  | "instruction.delete"
+  | "action.create"
+  | "action.void"
+  | "note.set"
+  | "break.assign";
+
+export interface ActivityEntry {
+  id: number;
+  at: string;
+  actorId: string | null;
+  actorLabel: string | null;
+  action: ActivityAction;
+  assetId: string | null;
+  subject: string;
+  detail: Record<string, unknown>;
+}
+
 export interface NetworkHandle {
   passphrase: string;
   chain?: ChainSource;
@@ -509,6 +536,19 @@ function toAsset(row: Row): AssetRecord {
   return asset;
 }
 
+function toActivity(row: Row): ActivityEntry {
+  return {
+    id: Number(row.id),
+    at: String(row.at),
+    actorId: row.actor_id ? String(row.actor_id) : null,
+    actorLabel: row.actor_label ? String(row.actor_label) : null,
+    action: String(row.action) as ActivityAction,
+    assetId: row.asset_id ? String(row.asset_id) : null,
+    subject: String(row.subject),
+    detail: JSON.parse(String(row.detail)) as Record<string, unknown>,
+  };
+}
+
 function toEvent(row: Row): AssetEvent {
   const ev: AssetEvent = {
     id: String(row.id),
@@ -756,6 +796,59 @@ export class Concord {
     }
   }
 
+  // ── activity log ──────────────────────────────────────────────────────────
+
+  /** Append one row to the activity log. Rows are only ever inserted, never changed. */
+  private logActivity(
+    action: ActivityAction,
+    actor: Actor | undefined,
+    assetId: string | null,
+    subject: string,
+    detail: Record<string, unknown> = {},
+  ): void {
+    this.db.insert(
+      "INSERT INTO activity (at, actor_id, actor_label, action, asset_id, subject, detail) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      now(),
+      actor?.id ?? null,
+      actor?.label ?? null,
+      action,
+      assetId,
+      subject,
+      JSON.stringify(detail),
+    );
+  }
+
+  /**
+   * The workspace activity log, newest first: who imported, deleted, signed off and watched what.
+   * With `ref`, only one asset's rows; an asset that is no longer watched is still found by its id.
+   * `before` is an entry id, for paging back from the last entry of the previous page.
+   */
+  activity(ref?: string, options: { limit?: number; before?: number } = {}): ActivityEntry[] {
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+    if (ref !== undefined) {
+      let assetId = ref;
+      try {
+        assetId = this.asset(ref).id;
+      } catch (err) {
+        // A deleted asset's trail stays readable by its id; an id with no trail is unknown.
+        if (!(err instanceof NotFound)) throw err;
+        if (!this.db.get("SELECT 1 FROM activity WHERE asset_id = ? LIMIT 1", ref)) throw err;
+      }
+      where.push("asset_id = ?");
+      params.push(assetId);
+    }
+    if (options.before !== undefined) {
+      if (!Number.isSafeInteger(options.before)) throw new Invalid("before must be an activity id");
+      where.push("id < ?");
+      params.push(options.before);
+    }
+    const rawLimit = options.limit !== undefined && Number.isFinite(options.limit) ? Math.trunc(options.limit) : 100;
+    params.push(Math.min(Math.max(rawLimit, 1), 1000));
+    const clause = where.length ? `WHERE ${where.join(" AND ")} ` : "";
+    return this.db.all(`SELECT * FROM activity ${clause}ORDER BY id DESC LIMIT ?`, ...params).map(toActivity);
+  }
+
   // ── assets ────────────────────────────────────────────────────────────────
 
   /** By contract id, or by code when exactly one watched asset carries it. */
@@ -887,6 +980,10 @@ export class Concord {
           resolved.id,
         );
         this.touch(resolved.id);
+        this.logActivity("asset.watch", options.actor, resolved.id, `asset ${resolved.code}`, {
+          network: input.network,
+          asset: resolved.id,
+        });
         return this.asset(resolved.id);
       }
       throw new Invalid(`${resolved.code} is already watched`);
@@ -918,13 +1015,23 @@ export class Concord {
       throw err;
     }
     this.touch(resolved.id);
+    const logWatch = () =>
+      // A pay asset watched on its own for a dividend is bookkeeping, not someone's decision.
+      options.flowOnly ||
+      this.logActivity("asset.watch", options.actor, resolved.id, `asset ${resolved.code}`, {
+        network: input.network,
+        asset: resolved.id,
+      });
     if (options.defer) {
+      logWatch();
       // sync() records its own failure on the asset, where the dashboard shows it.
       void this.sync(resolved.id).catch(() => {});
       return this.asset(resolved.id);
     }
     try {
-      return await this.prepare(this.asset(resolved.id));
+      const ready = await this.prepare(this.asset(resolved.id));
+      logWatch();
+      return ready;
     } catch (err) {
       this.db.write("DELETE FROM assets WHERE id = ?", resolved.id);
       throw err;
@@ -1030,13 +1137,18 @@ export class Concord {
   }
 
   /** Stop watching: the asset, its events and every book uploaded against it are deleted. */
-  async unwatchAsset(ref: string): Promise<void> {
+  async unwatchAsset(ref: string, actor?: Actor): Promise<void> {
     const asset = this.asset(ref);
     this.removing.add(asset.id);
     try {
       // A pass still running would write its events into an asset watched again under the same id.
       await this.syncing.get(asset.id)?.catch(() => {});
-      this.db.write("DELETE FROM assets WHERE id = ?", asset.id);
+      const counts = this.deletionCounts(asset.id);
+      this.db.tx(() => {
+        this.db.write("DELETE FROM assets WHERE id = ?", asset.id);
+        // The log has no foreign key to assets, so this row and the asset's earlier ones stay.
+        this.logActivity("asset.unwatch", actor, asset.id, `asset ${asset.code}`, { network: asset.network, ...counts });
+      });
       this.touch(asset.id);
     } finally {
       this.removing.delete(asset.id);
@@ -1049,7 +1161,7 @@ export class Concord {
    * out of a gap left by the indexer being down for longer than the RPC keeps events. Uploaded
    * books, past runs and sign-offs stay.
    */
-  async rebuild(ref: string, options: { defer?: boolean } = {}): Promise<AssetRecord> {
+  async rebuild(ref: string, options: { defer?: boolean; actor?: Actor } = {}): Promise<AssetRecord> {
     const asset = this.asset(ref);
     if (this.removing.has(asset.id)) throw new NotFound(`asset ${ref} is not watched`);
     await this.syncing.get(asset.id)?.catch(() => {});
@@ -1065,6 +1177,7 @@ export class Concord {
         asset.issuer ? "baseline" : "window",
         asset.id,
       );
+      this.logActivity("asset.rebuild", options.actor, asset.id, `asset ${asset.code}`);
     });
     this.touch(asset.id);
     // The history is gone until the next pass; a deferred rebuild must not keep showing it.
@@ -1559,6 +1672,13 @@ export class Concord {
           p.status ?? null,
         );
       }
+      this.logActivity("register.import", actor, asset.id, `register ${id}`, {
+        asOf,
+        source: label(input.source, "source", 200) ?? "upload",
+        sha256: sha256(input.csv),
+        positions: parsed.positions.length,
+        issues: parsed.issues.length,
+      });
       return id;
     });
     return { registerId, asOf, positions: parsed.positions.length, issues: parsed.issues, duplicate: false };
@@ -1585,7 +1705,7 @@ export class Concord {
   }
 
   /** Remove a register, its holder lines and every reconciliation run against it. */
-  deleteRegister(ref: string, registerId: number): { runs: number } {
+  deleteRegister(ref: string, registerId: number, actor?: Actor): { runs: number } {
     const asset = this.asset(ref);
     const runs =
       this.db.get<{ count: number }>(
@@ -1593,7 +1713,11 @@ export class Concord {
         registerId,
         asset.id,
       )?.count ?? 0;
-    const removed = this.db.write("DELETE FROM registers WHERE id = ? AND asset_id = ?", registerId, asset.id);
+    const removed = this.db.tx(() => {
+      const n = this.db.write("DELETE FROM registers WHERE id = ? AND asset_id = ?", registerId, asset.id);
+      if (n > 0) this.logActivity("register.delete", actor, asset.id, `register ${registerId}`, { runs });
+      return n;
+    });
     if (removed === 0) throw new NotFound("no such register for this asset");
     // Its runs went with it, and the latest run may have been one of them.
     this.refreshStats(asset.id);
@@ -1689,7 +1813,12 @@ export class Concord {
     });
   }
 
-  importJournal(ref: string, csv: string, options?: { mode?: "merge" | "replace"; allowPartial?: boolean }) {
+  importJournal(
+    ref: string,
+    csv: string,
+    options?: { mode?: "merge" | "replace"; allowPartial?: boolean },
+    actor?: Actor,
+  ) {
     const mode = options?.mode ?? "merge";
     const allowPartial = options?.allowPartial ?? false;
     if (mode !== "merge" && mode !== "replace") {
@@ -1772,6 +1901,15 @@ export class Concord {
           );
         }
       }
+      this.logActivity("journal.import", actor, asset.id, "journal", {
+        mode,
+        sha256: sha256(csv),
+        entries: parsed.entries.length,
+        added,
+        replaced,
+        removed,
+        issues: parsed.issues.length,
+      });
     });
     return {
       entries: parsed.entries.length,
@@ -1840,13 +1978,17 @@ export class Concord {
   }
 
   /** Remove a single journal entry by its ref. */
-  deleteJournalEntry(ref: string, entryRef: string): void {
+  deleteJournalEntry(ref: string, entryRef: string, actor?: Actor): void {
     const asset = this.asset(ref);
-    const removed = this.db.write("DELETE FROM journal WHERE asset_id = ? AND ref = ?", asset.id, entryRef);
+    const removed = this.db.tx(() => {
+      const n = this.db.write("DELETE FROM journal WHERE asset_id = ? AND ref = ?", asset.id, entryRef);
+      if (n > 0) this.logActivity("journal.delete", actor, asset.id, `journal entry ${entryRef}`);
+      return n;
+    });
     if (removed === 0) throw new NotFound(`no such journal entry ${entryRef} for this asset`);
   }
 
-  importInstructions(ref: string, csv: string, options: { mode?: "merge" | "replace" } = {}) {
+  importInstructions(ref: string, csv: string, options: { mode?: "merge" | "replace" } = {}, actor?: Actor) {
     const mode = options.mode ?? "merge";
     if (mode !== "merge" && mode !== "replace") {
       throw new Invalid('mode must be "merge" or "replace"');
@@ -1896,6 +2038,15 @@ export class Concord {
           }
         }
       }
+      this.logActivity("instructions.import", actor, asset.id, "instructions", {
+        mode,
+        sha256: sha256(csv),
+        instructions: parsed.instructions.length,
+        added,
+        replaced,
+        removed,
+        issues: parsed.issues.length,
+      });
     });
     this.refreshStats(asset.id);
     return { instructions: parsed.instructions.length, added, replaced, removed, issues: parsed.issues };
@@ -1933,9 +2084,13 @@ export class Concord {
   }
 
   /** Remove a single instruction by its ref. */
-  deleteInstruction(ref: string, instructionRef: string): void {
+  deleteInstruction(ref: string, instructionRef: string, actor?: Actor): void {
     const asset = this.asset(ref);
-    const removed = this.db.write("DELETE FROM instructions WHERE asset_id = ? AND ref = ?", asset.id, instructionRef);
+    const removed = this.db.tx(() => {
+      const n = this.db.write("DELETE FROM instructions WHERE asset_id = ? AND ref = ?", asset.id, instructionRef);
+      if (n > 0) this.logActivity("instruction.delete", actor, asset.id, `instruction ${instructionRef}`);
+      return n;
+    });
     if (removed === 0) throw new NotFound(`no such instruction ${instructionRef} for this asset`);
   }
 
@@ -2512,6 +2667,7 @@ ul { margin: 6px 0 0; padding-left: 20px; }
       );
       // A sign-off moves a break out of the open count the runs list reads from a column.
       if (scope === "recon") this.countOpenBreaks(asset.id);
+      this.logActivity("note.set", actor, asset.id, `break ${key}`, { scope, status: input.status });
     });
     this.refreshStats(asset.id);
     return { ok: true };
@@ -2553,7 +2709,7 @@ ul { margin: 6px 0 0; padding-left: 20px; }
    * Give a break an owner, or clear it with null. The caller checks that the person is a member of
    * the workspace; this only records them beside the note, where every payload and the CSV read it.
    */
-  assignBreak(ref: string, scope: string, key: string, assignee: Actor | null) {
+  assignBreak(ref: string, scope: string, key: string, assignee: Actor | null, actor?: Actor) {
     const asset = this.asset(ref);
     if (typeof key !== "string" || !key.trim() || key.length > 500) throw new Invalid("key must be short text");
     const brk = this.currentBreaks(asset.id, scope)?.find((b) => b.key === key);
@@ -2577,6 +2733,11 @@ ul { margin: 6px 0 0; padding-left: 20px; }
       assignee?.label ?? null,
       now(),
     );
+    this.logActivity("break.assign", actor, asset.id, `break ${key}`, {
+      scope,
+      assigneeId: assignee?.id ?? null,
+      assigneeLabel: assignee?.label ?? null,
+    });
     return { ok: true, scope, key, assigneeId: assignee?.id ?? null, assigneeLabel: assignee?.label ?? null };
   }
 
@@ -2765,6 +2926,11 @@ ul { margin: 6px 0 0; padding-left: 20px; }
       actor?.label ?? null,
       now(),
     );
+    this.logActivity("action.create", actor, asset.id, `corporate action ${id}`, {
+      type: input.type,
+      label: title,
+      recordTime,
+    });
     return this.reconcileAction(id);
   }
 
@@ -3266,13 +3432,16 @@ ul { margin: 6px 0 0; padding-left: 20px; }
     const text = reason.trim();
     if (text.length > 4000) throw new Invalid("reason is too long");
     if (row.voided_at) throw new Invalid(`corporate action ${id} is already voided`);
-    this.db.write(
-      "UPDATE actions SET voided_at = ?, voided_by = ?, void_reason = ? WHERE id = ?",
-      now(),
-      actor?.label ?? null,
-      text,
-      id,
-    );
+    this.db.tx(() => {
+      this.db.write(
+        "UPDATE actions SET voided_at = ?, voided_by = ?, void_reason = ? WHERE id = ?",
+        now(),
+        actor?.label ?? null,
+        text,
+        id,
+      );
+      this.logActivity("action.void", actor, String(row.asset_id), `corporate action ${id}`, { reason: text });
+    });
     // A voided action's breaks stop counting as open in the stored overview figures.
     this.refreshStats(String(row.asset_id));
     return this.action(id);
@@ -3615,6 +3784,11 @@ ul { margin: 6px 0 0; padding-left: 20px; }
       events: this.loadEvents(asset.id)
         .filter((e) => inPeriod(e.closedAt))
         .map((e) => this.eventJson(e, asset.decimals)),
+      // Like the sign-offs, the whole trail in wall-clock time, oldest first.
+      activity: this.db
+        .all("SELECT * FROM activity WHERE asset_id = ? ORDER BY id", asset.id)
+        .map(toActivity)
+        .map(({ assetId: _assetId, ...entry }) => entry),
     };
     const digest = auditPackDigest({ schemaVersion: AUDIT_PACK_SCHEMA_VERSION, generator: "concord/0.1.0", ...content });
     const signingKey = options.signingKey ?? this.options.signingKey ?? process.env.CONCORD_SIGNING_KEY;

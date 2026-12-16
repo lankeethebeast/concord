@@ -33,7 +33,8 @@
     "corporateActions": { "type": "array", "items": { "$ref": "#/definitions/corporateAction" } },
     "controls": { "$ref": "#/definitions/controls" },
     "signoffHistory": { "type": "array", "items": { "$ref": "#/definitions/signoff" } },
-    "events": { "type": "array", "items": { "$ref": "#/definitions/event" } }
+    "events": { "type": "array", "items": { "$ref": "#/definitions/event" } },
+    "activity": { "type": "array", "items": { "$ref": "#/definitions/activity" } }
   },
   "definitions": {
     "register": {
@@ -60,6 +61,36 @@
         },
         "importedBy": { "$ref": "#/definitions/nullableString" },
         "importedAt": { "$ref": "#/definitions/dateTime" }
+      }
+    },
+    "activity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "at", "actorId", "actorLabel", "action", "subject", "detail"],
+      "properties": {
+        "id": { "type": "integer" },
+        "at": { "$ref": "#/definitions/dateTime" },
+        "actorId": { "type": ["string", "null"] },
+        "actorLabel": { "type": ["string", "null"] },
+        "action": {
+          "enum": [
+            "asset.watch",
+            "asset.unwatch",
+            "asset.rebuild",
+            "register.import",
+            "register.delete",
+            "journal.import",
+            "journal.delete",
+            "instructions.import",
+            "instruction.delete",
+            "action.create",
+            "action.void",
+            "note.set",
+            "break.assign"
+          ]
+        },
+        "subject": { "type": "string" },
+        "detail": { "type": "object" }
       }
     },
     "signoff": {

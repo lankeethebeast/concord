@@ -49,6 +49,12 @@ Everything to date; Concord's history begins 2026-10 with the commits below.
 
 ### Added
 
+- A workspace activity log (#579): watching, unwatching and rebuilding an asset, register,
+  journal and instruction imports and deletions, corporate action creation and voiding, sign-offs
+  and break assignments each append a row with who did it and when. Read it with
+  `GET /api/activity` (optionally `?asset=`, `limit`, `before`); each asset's rows are in its
+  audit pack as `activity`. Deleting an asset keeps its rows. Schema: `ORG_MIGRATIONS` entry 15
+  adds the `activity` table.
 - A dividend paid in an asset nobody watches now watches that asset automatically as a hidden,
   flow-only asset, so the payments can be reconciled (#569). Schema: `ORG_MIGRATIONS` entry 11
   adds `assets.flow_only`.

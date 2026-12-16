@@ -339,6 +339,23 @@ a sync pass (also one that adds nothing, since the controls log runs to the read
 a rebuild, a reconciliation, a deleted register, a sign-off, an instructions import and a
 corporate action's reconciliation. An asset that has never been synced is always recomputed.
 
+### `activity`
+
+Who imported, deleted, signed off and watched what (migration 15). Rows are only ever inserted.
+The table has no foreign key, so deleting an asset leaves its rows, including the
+`asset.unwatch` row that records the deletion. Read with `GET /api/activity?asset=&limit=&before=`;
+each asset's rows are also in its audit pack as `activity`.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | INTEGER | Autoincrement; newest is highest. `before` pages on it. |
+| `at` | TEXT | When it happened. |
+| `actor_id`, `actor_label` | TEXT, null | The member who did it; `NULL` for the CLI and automatic changes. |
+| `action` | TEXT | `asset.watch`, `asset.unwatch`, `asset.rebuild`, `register.import`, `register.delete`, `journal.import`, `journal.delete`, `instructions.import`, `instruction.delete`, `action.create`, `action.void`, `note.set`, `break.assign`. |
+| `asset_id` | TEXT, null | The asset concerned. Not a foreign key. |
+| `subject` | TEXT | What was acted on, e.g. `register 3`, `break <key>`, `corporate action 2`. |
+| `detail` | TEXT (JSON) | Action-specific facts, e.g. a file's `sha256` and counts, a sign-off's `status`, a void `reason`. |
+
 ## Control database (`control.db`)
 
 ```mermaid
