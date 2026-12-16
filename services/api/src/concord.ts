@@ -280,6 +280,16 @@ export function auditPackDigest(pack: Record<string, unknown>): string {
   return sha256(canonicalJson(content));
 }
 const MAX_REGISTER_CLOCK_SKEW_MS = 5 * 60_000;
+
+/** How many parsed rows an import preview shows by default, and at most. */
+export const PREVIEW_ROWS_DEFAULT = 20;
+export const PREVIEW_ROWS_MAX = 500;
+
+function previewRows(rows: number | undefined): number {
+  if (rows === undefined) return PREVIEW_ROWS_DEFAULT;
+  if (!Number.isSafeInteger(rows) || rows < 0) throw new Invalid("rows must be a non-negative integer");
+  return Math.min(rows, PREVIEW_ROWS_MAX);
+}
 const DEFAULT_INSTRUCTION_WINDOW_HOURS = 72;
 const DEFAULT_MOVEMENT_WINDOW_HOURS = 24;
 const MIN_WINDOW_HOURS = 1;
@@ -1507,8 +1517,8 @@ export class Concord {
 
   // ── register side ─────────────────────────────────────────────────────────
 
-  importRegister(ref: string, input: { csv: string; asOf: string; source?: string }, actor?: Actor) {
-    const asset = this.asset(ref);
+  /** Parse and validate a register upload exactly as `importRegister` does, without writing. */
+  private parseRegisterImport(asset: AssetRecord, input: { csv: string; asOf: string }) {
     const asOf = isoTime(input.asOf, "asOf");
     if (Date.parse(asOf) > Date.now() + MAX_REGISTER_CLOCK_SKEW_MS) {
       throw new Invalid("asOf cannot be more than 5 minutes in the future");
@@ -1520,13 +1530,24 @@ export class Concord {
       throw new Invalid((err as Error).message);
     }
     if (parsed.positions.length === 0) throw new Invalid("register has no usable rows");
-    // The same bytes for the same instant is the same register, not a second one.
-    const existing = this.db.get<{ id: number }>(
+    return { asOf, parsed };
+  }
+
+  /** The stored register with the same bytes for the same instant, if any. */
+  private sameRegister(assetId: string, asOf: string, csv: string) {
+    return this.db.get<{ id: number }>(
       "SELECT id FROM registers WHERE asset_id = ? AND as_of = ? AND sha256 = ? ORDER BY id LIMIT 1",
-      asset.id,
+      assetId,
       asOf,
-      sha256(input.csv),
+      sha256(csv),
     );
+  }
+
+  importRegister(ref: string, input: { csv: string; asOf: string; source?: string }, actor?: Actor) {
+    const asset = this.asset(ref);
+    const { asOf, parsed } = this.parseRegisterImport(asset, input);
+    // The same bytes for the same instant is the same register, not a second one.
+    const existing = this.sameRegister(asset.id, asOf, input.csv);
     if (existing) {
       return {
         registerId: existing.id,
@@ -1562,6 +1583,47 @@ export class Concord {
       return id;
     });
     return { registerId, asOf, positions: parsed.positions.length, issues: parsed.issues, duplicate: false };
+  }
+
+  /**
+   * Dry run of `importRegister`: the same parser and validation, the counts, the first `rows`
+   * parsed positions, the issues, and what a reconciliation would summarise against chain state
+   * at `asOf` from the events already indexed. Nothing is written and the chain is not synced.
+   */
+  previewRegister(ref: string, input: { csv: string; asOf: string }, options: { rows?: number } = {}) {
+    const asset = this.asset(ref);
+    const { asOf, parsed } = this.parseRegisterImport(asset, input);
+    const fmt = (v: bigint) => formatUnits(v, asset.decimals);
+    const state = this.state(asset, asOf, this.loadEvents(asset.id));
+    const positions = reconcilePositions(state, parsed.positions, {
+      ignore: asset.ignore,
+      ...(asset.tolerance ? { tolerance: BigInt(asset.tolerance) } : {}),
+    });
+    const s = positions.summary;
+    return {
+      asOf,
+      positions: parsed.positions.length,
+      issues: parsed.issues,
+      duplicate: this.sameRegister(asset.id, asOf, input.csv) !== undefined,
+      rows: parsed.positions.slice(0, previewRows(options.rows)).map((p) => ({
+        holderId: p.holderId,
+        holderName: p.holderName ?? null,
+        account: p.account ?? null,
+        units: fmt(p.units),
+        status: p.status ?? null,
+      })),
+      chainSyncedAt: asset.syncedAt ?? null,
+      chainBehind: !asset.syncedAt || asset.syncedAt < asOf,
+      summary: {
+        chainSupply: fmt(s.chainSupply),
+        registerTotal: fmt(s.registerTotal),
+        supplyDifference: fmt(s.chainSupply - s.registerTotal),
+        unmappedUnits: fmt(s.unmappedUnits),
+        chainHolders: s.chainHolders,
+        registerHolders: s.registerHolders,
+        breakCount: positions.breaks.length,
+      },
+    };
   }
 
   registers(ref: string) {
@@ -1689,13 +1751,8 @@ export class Concord {
     });
   }
 
-  importJournal(ref: string, csv: string, options?: { mode?: "merge" | "replace"; allowPartial?: boolean }) {
-    const mode = options?.mode ?? "merge";
-    const allowPartial = options?.allowPartial ?? false;
-    if (mode !== "merge" && mode !== "replace") {
-      throw new Invalid("mode must be 'merge' or 'replace'");
-    }
-    const asset = this.asset(ref);
+  /** Parse and validate a journal upload exactly as `importJournal` does, without writing. */
+  private parseJournalImport(asset: AssetRecord, csv: string, mode: "merge" | "replace", allowPartial: boolean) {
     let parsed;
     try {
       parsed = parseJournalCsv(csv, asset.decimals);
@@ -1707,6 +1764,62 @@ export class Concord {
         `cannot replace journal: CSV contains ${parsed.issues.length} parse errors and allowPartial is false`,
       );
     }
+    return parsed;
+  }
+
+  /**
+   * Dry run of `importJournal`: the same parser, validation and mode rules, with the counts the
+   * import would report, the first `rows` parsed entries and the issues. Nothing is written.
+   */
+  previewJournal(
+    ref: string,
+    csv: string,
+    options: { mode?: "merge" | "replace"; allowPartial?: boolean; rows?: number } = {},
+  ) {
+    const mode = options.mode ?? "merge";
+    if (mode !== "merge" && mode !== "replace") {
+      throw new Invalid("mode must be 'merge' or 'replace'");
+    }
+    const asset = this.asset(ref);
+    const parsed = this.parseJournalImport(asset, csv, mode, options.allowPartial ?? false);
+    const existingRefs = new Set(
+      this.db.all<{ ref: string }>("SELECT ref FROM journal WHERE asset_id = ?", asset.id).map((r) => r.ref),
+    );
+    const fileRefs = new Set(parsed.entries.map((e) => e.ref));
+    let added = 0;
+    let replaced = 0;
+    for (const r of fileRefs) {
+      if (existingRefs.has(r)) replaced++;
+      else added++;
+    }
+    const removed = mode === "replace" ? [...existingRefs].filter((r) => !fileRefs.has(r)).length : 0;
+    return {
+      mode,
+      entries: parsed.entries.length,
+      issues: parsed.issues,
+      added,
+      replaced,
+      removed,
+      rows: parsed.entries.slice(0, previewRows(options.rows)).map((e) => ({
+        ref: e.ref,
+        date: e.date,
+        type: e.type,
+        from: e.from ?? null,
+        to: e.to ?? null,
+        units: formatUnits(e.units, asset.decimals),
+        txHash: e.txHash ?? null,
+      })),
+    };
+  }
+
+  importJournal(ref: string, csv: string, options?: { mode?: "merge" | "replace"; allowPartial?: boolean }) {
+    const mode = options?.mode ?? "merge";
+    const allowPartial = options?.allowPartial ?? false;
+    if (mode !== "merge" && mode !== "replace") {
+      throw new Invalid("mode must be 'merge' or 'replace'");
+    }
+    const asset = this.asset(ref);
+    const parsed = this.parseJournalImport(asset, csv, mode, allowPartial);
 
     const existing = this.db.all<{ ref: string }>("SELECT ref FROM journal WHERE asset_id = ?", asset.id);
     const existingRefs = new Set(existing.map((r) => r.ref));
@@ -1846,12 +1959,8 @@ export class Concord {
     if (removed === 0) throw new NotFound(`no such journal entry ${entryRef} for this asset`);
   }
 
-  importInstructions(ref: string, csv: string, options: { mode?: "merge" | "replace" } = {}) {
-    const mode = options.mode ?? "merge";
-    if (mode !== "merge" && mode !== "replace") {
-      throw new Invalid('mode must be "merge" or "replace"');
-    }
-    const asset = this.asset(ref);
+  /** Parse and validate an instructions upload exactly as `importInstructions` does, without writing. */
+  private parseInstructionsImport(asset: AssetRecord, csv: string, mode: "merge" | "replace") {
     let parsed;
     try {
       parsed = parseInstructionsCsv(csv, asset.decimals);
@@ -1863,6 +1972,60 @@ export class Concord {
         `replace mode refused because the CSV had ${parsed.issues.length} parse issue(s) (line ${parsed.issues[0]!.line}: ${parsed.issues[0]!.message})`,
       );
     }
+    return parsed;
+  }
+
+  /**
+   * Dry run of `importInstructions`: the same parser, validation and mode rules, with the counts
+   * the import would report, the first `rows` parsed instructions and the issues. Nothing is written.
+   */
+  previewInstructions(ref: string, csv: string, options: { mode?: "merge" | "replace"; rows?: number } = {}) {
+    const mode = options.mode ?? "merge";
+    if (mode !== "merge" && mode !== "replace") {
+      throw new Invalid('mode must be "merge" or "replace"');
+    }
+    const asset = this.asset(ref);
+    const parsed = this.parseInstructionsImport(asset, csv, mode);
+    const existingRefs = new Set(
+      this.db.all<{ ref: string }>("SELECT ref FROM instructions WHERE asset_id = ?", asset.id).map((r) => r.ref),
+    );
+    const before = new Set(existingRefs);
+    const incomingRefs = new Set<string>();
+    let added = 0;
+    let replaced = 0;
+    for (const i of parsed.instructions) {
+      if (existingRefs.has(i.ref)) replaced++;
+      else added++;
+      existingRefs.add(i.ref);
+      incomingRefs.add(i.ref);
+    }
+    const removed = mode === "replace" ? [...before].filter((r) => !incomingRefs.has(r)).length : 0;
+    return {
+      mode,
+      instructions: parsed.instructions.length,
+      added,
+      replaced,
+      removed,
+      issues: parsed.issues,
+      rows: parsed.instructions.slice(0, previewRows(options.rows)).map((i) => ({
+        ref: i.ref,
+        type: i.type,
+        account: i.account,
+        units: i.units === undefined ? null : formatUnits(i.units, asset.decimals),
+        issuedAt: i.issuedAt,
+        approvedBy: i.approvedBy ?? null,
+        reason: i.reason ?? null,
+      })),
+    };
+  }
+
+  importInstructions(ref: string, csv: string, options: { mode?: "merge" | "replace" } = {}) {
+    const mode = options.mode ?? "merge";
+    if (mode !== "merge" && mode !== "replace") {
+      throw new Invalid('mode must be "merge" or "replace"');
+    }
+    const asset = this.asset(ref);
+    const parsed = this.parseInstructionsImport(asset, csv, mode);
     let added = 0;
     let replaced = 0;
     let removed = 0;
