@@ -431,6 +431,32 @@ export function createApi(tenants: Tenants, auth: Auth, options: ApiOptions): Ho
     return c.json(c.var.ws.noteHistory(id(c), c.req.query("scope") || undefined, c.req.query("key") || undefined));
   });
 
+  priv.get("/assets/:id/audit-packs", (c) => c.json(c.var.ws.auditPacks(id(c))));
+  priv.post("/assets/:id/audit-packs", async (c) => {
+    const { ws, actor } = c.var;
+    throttle(c, "export", 20, 10 * 60_000);
+    const mediaType = (c.req.header("content-type") ?? "").split(";", 1)[0]?.trim().toLowerCase();
+    const body = mediaType === "application/json" ? (await c.req.raw.clone().text()).trim() : "";
+    const input = body ? await jsonBody<{ from?: unknown; to?: unknown }>(c) : {};
+    const p: { from?: string; to?: string } = {};
+    for (const key of ["from", "to"] as const) {
+      const value = input[key];
+      if (value === undefined || value === null || value === "") continue;
+      if (typeof value !== "string") throw new Invalid(`${key} must be a date-time`);
+      p[key] = value;
+    }
+    return c.json(ws.archivePack(id(c), p, actor), 201);
+  });
+  priv.get("/assets/:id/audit-packs/:packId", (c) => {
+    const { ws } = c.var;
+    const asset = ws.asset(id(c));
+    const pack = ws.auditPack(asset.id, numeric(c, "packId"));
+    c.header("content-type", "application/json; charset=utf-8");
+    c.header("content-disposition", `attachment; filename="concord-${fileSafe(asset.code)}-audit-pack-${pack.id}.json"`);
+    c.header("x-concord-pack-sha256", pack.sha256);
+    c.header("x-concord-bytes-sha256", pack.bytesSha256);
+    return c.body(new Uint8Array(pack.bytes));
+  });
   priv.get("/assets/:id/export", (c) => {
     const { ws } = c.var;
     const asset = ws.asset(id(c));

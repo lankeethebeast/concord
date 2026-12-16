@@ -1,7 +1,8 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
@@ -2471,6 +2472,90 @@ describe("Concord", () => {
       await expect(damaged.sync(watched.id)).rejects.toThrow(/saved indexing position is unreadable/);
       expect(damaged.asset(watched.id).syncError).toMatch(/Rebuild this asset/);
     }
+  });
+
+  describe("archived audit packs", () => {
+    const ann = { id: "u-ann", label: "Ann <ann@example.test>" };
+
+    it("keeps the exact bytes of a generated pack, matching their digests, after the books change", async () => {
+      await concord.sync("FUND");
+      const { registerId } = concord.importRegister("FUND", { csv: `holder_id,account,units\nA,${h1},80\n`, asOf: at(40) });
+      const run = await concord.reconcile("FUND", registerId);
+
+      const entry = concord.archivePack("FUND", { from: at(1), to: at(50) }, ann);
+      expect(entry).toMatchObject({
+        assetId,
+        period: { from: at(1), to: at(50) },
+        createdBy: ann.label,
+        createdById: ann.id,
+      });
+
+      const first = concord.auditPack("FUND", entry.id);
+      expect(first.bytes.length).toBe(entry.size);
+      expect(createHash("sha256").update(first.bytes).digest("hex")).toBe(entry.bytesSha256);
+      const pack = JSON.parse(first.bytes.toString("utf8"));
+      expect(pack.sha256).toBe(entry.sha256);
+      expect(pack.period).toEqual({ from: at(1), to: at(50) });
+      expect(verifyPack(pack).digestValid).toBe(true);
+
+      // Later sign-offs change what a fresh pack would say, but not the archived one.
+      const brk = run.breaks[0]!;
+      concord.setNote("FUND", "recon", brk.key, { fingerprint: brk.fingerprint, status: "resolved", note: "fixed" }, ann);
+      expect(concord.auditExport("FUND", { from: at(1), to: at(50) }).sha256).not.toBe(entry.sha256);
+      expect(concord.auditPack("FUND", entry.id).bytes.equals(first.bytes)).toBe(true);
+    });
+
+    it("lists packs newest first without their contents and refuses to change one", async () => {
+      await concord.sync("FUND");
+      const older = concord.archivePack("FUND");
+      const newer = concord.archivePack("FUND", { to: at(20) });
+      const list = concord.auditPacks("FUND");
+      expect(list.map((p) => p.id)).toEqual([newer.id, older.id]);
+      expect(list[0]).not.toHaveProperty("bytes");
+
+      expect(() => concord.db.write("UPDATE audit_packs SET sha256 = 'x' WHERE id = ?", older.id)).toThrow(/immutable/);
+      expect(() => concord.auditPack("FUND", 999)).toThrow(NotFound);
+    });
+
+    it("refuses bytes that no longer match their digest", async () => {
+      await concord.sync("FUND");
+      const entry = concord.archivePack("FUND");
+      concord.db.raw.exec("DROP TRIGGER audit_packs_immutable");
+      concord.db.write(
+        "UPDATE audit_packs SET body = ? WHERE id = ?",
+        gzipSync(Buffer.from('{"tampered":true}')).toString("base64"),
+        entry.id,
+      );
+      expect(() => concord.auditPack("FUND", entry.id)).toThrow(/does not match its stored digest/);
+    });
+
+    it("goes with its asset when the asset is deleted", async () => {
+      await concord.sync("FUND");
+      concord.archivePack("FUND");
+      await concord.unwatchAsset("FUND");
+      expect(concord.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM audit_packs")?.n).toBe(0);
+    });
+
+    it("archives, lists and downloads packs over the API", async () => {
+      const h = harness();
+      const owner = await new Client(h.app).signUp("packs@example.test", "Packs Org", "Pia");
+      const asset = await owner.json<{ id: string }>("/api/assets", {
+        body: { network: "testnet", asset: `PACK:${key()}`, fromLedger: 1 },
+      });
+      const created = await owner.call(`/api/assets/${asset.id}/audit-packs`, { body: { to: at(10) } });
+      expect(created.status).toBe(201);
+      const entry = (await created.json()) as { id: number; sha256: string; bytesSha256: string; createdBy: string };
+      expect(entry.createdBy).toContain("Pia");
+      expect(await owner.json(`/api/assets/${asset.id}/audit-packs`)).toEqual([entry]);
+
+      const download = await owner.call(`/api/assets/${asset.id}/audit-packs/${entry.id}`);
+      expect(download.status).toBe(200);
+      expect(download.headers.get("x-concord-bytes-sha256")).toBe(entry.bytesSha256);
+      const bytes = Buffer.from(await download.arrayBuffer());
+      expect(createHash("sha256").update(bytes).digest("hex")).toBe(entry.bytesSha256);
+      expect(JSON.parse(bytes.toString("utf8")).sha256).toBe(entry.sha256);
+      expect((await owner.call(`/api/assets/${asset.id}/audit-packs`, { body: { to: 5 } })).status).toBe(400);
+    });
   });
 
   it("reports a gap instead of indexing across it", async () => {

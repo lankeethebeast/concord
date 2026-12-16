@@ -15,6 +15,24 @@ This document describes the audit pack Concord produces for one watched asset: t
 
 _Source: `services/api/src/api.ts` (export route), `services/api/src/cli.ts` (export command), `services/api/src/concord.ts` (`exportCsv`)._
 
+## Keeping the pack you handed over
+
+Notes, runs and sign-offs keep changing, so generating a pack again later gives a different
+`sha256`. To keep the exact pack an auditor received, archive it:
+
+- `POST /api/assets/:id/audit-packs` with an optional `{ "from": ..., "to": ... }` generates the
+  pack for that period (signed when a signing key is configured) and stores it. The response is
+  the archive entry: `id`, `assetId`, `period`, `sha256` (the pack's own content digest),
+  `bytesSha256` (SHA-256 of the stored JSON bytes), `size`, `createdBy`, `createdById` and
+  `createdAt` (the pack's `generatedAt`).
+- `GET /api/assets/:id/audit-packs` lists the archived packs, newest first, without contents.
+- `GET /api/assets/:id/audit-packs/:packId` downloads the stored bytes unchanged, with the
+  `x-concord-pack-sha256` and `x-concord-bytes-sha256` headers. Their SHA-256 equals
+  `bytesSha256`, and `concord verify-pack` accepts them.
+
+Archived packs are stored compressed in the workspace database and are never updated. They stay
+when an asset is archived and go with the asset when it is deleted, or with the workspace.
+
 ## File names
 
 Names are built from the asset code and the UTC date the file was generated (`YYYY-MM-DD`). Any character in the asset code outside `A-Za-z0-9._-` is replaced with `-`.

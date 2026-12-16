@@ -263,6 +263,27 @@ CREATE TABLE asset_stats (
   updated_at TEXT NOT NULL
 );
 `,
+  // v15: audit packs as handed over, kept byte for byte so the exact pack can be produced again
+  `
+CREATE TABLE audit_packs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  asset_id TEXT NOT NULL REFERENCES assets (id) ON DELETE CASCADE,
+  period_from TEXT NOT NULL,
+  period_to TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  bytes_sha256 TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  created_by TEXT,
+  created_by_id TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX audit_packs_asset ON audit_packs (asset_id, id);
+CREATE TRIGGER audit_packs_immutable BEFORE UPDATE ON audit_packs
+BEGIN
+  SELECT RAISE(ABORT, 'archived audit packs are immutable');
+END;
+`,
 ];
 
 /** Identity: who may sign in, and which workspace each session is bound to. */

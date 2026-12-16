@@ -1,5 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { gunzipSync, gzipSync } from "node:zlib";
 import {
   buildControlsLog,
   dividendBreakdown,
@@ -507,6 +508,35 @@ function toAsset(row: Row): AssetRecord {
   if (row.tolerance) asset.tolerance = String(row.tolerance);
   if (row.flow_only) asset.flowOnly = true;
   return asset;
+}
+
+/** An archived audit pack's record, without its contents. */
+export interface AuditPackEntry {
+  id: number;
+  assetId: string;
+  period: { from: string; to: string };
+  /** The pack's own `sha256`: its content digest, as `verify-pack` checks it. */
+  sha256: string;
+  /** SHA-256 of the stored JSON bytes, which a download reproduces exactly. */
+  bytesSha256: string;
+  size: number;
+  createdBy: string | null;
+  createdById: string | null;
+  createdAt: string;
+}
+
+function toAuditPackEntry(row: Row): AuditPackEntry {
+  return {
+    id: Number(row.id),
+    assetId: String(row.asset_id),
+    period: { from: String(row.period_from), to: String(row.period_to) },
+    sha256: String(row.sha256),
+    bytesSha256: String(row.bytes_sha256),
+    size: Number(row.size),
+    createdBy: row.created_by ? String(row.created_by) : null,
+    createdById: row.created_by_id ? String(row.created_by_id) : null,
+    createdAt: String(row.created_at),
+  };
 }
 
 function toEvent(row: Row): AssetEvent {
@@ -3638,6 +3668,65 @@ ul { margin: 6px 0 0; padding-left: 20px; }
       ...(signature ? { keyId, signature } : {}),
       ...content,
     };
+  }
+
+  /**
+   * Generate the audit pack for a period and keep it exactly as generated: the JSON bytes are
+   * stored gzip-compressed with the pack's content digest, a digest of the bytes themselves, the
+   * period, who asked and when. Rows are never updated (a trigger refuses it), so the pack an
+   * auditor was given can be downloaded again byte for byte even after notes and runs change.
+   */
+  archivePack(
+    ref: string,
+    period: { from?: string; to?: string } = {},
+    actor?: Actor,
+    options: { signingKey?: string } = {},
+  ): AuditPackEntry {
+    const pack = this.auditExport(ref, period, options);
+    const bytes = Buffer.from(JSON.stringify(pack), "utf8");
+    const id = this.db.insert(
+      `INSERT INTO audit_packs (asset_id, period_from, period_to, sha256, bytes_sha256, size, body, created_by, created_by_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      pack.asset.id,
+      pack.period.from,
+      pack.period.to,
+      pack.sha256,
+      createHash("sha256").update(bytes).digest("hex"),
+      bytes.length,
+      gzipSync(bytes).toString("base64"),
+      actor?.label ?? null,
+      actor?.id ?? null,
+      pack.generatedAt,
+    );
+    return this.auditPacks(pack.asset.id).find((p) => p.id === id)!;
+  }
+
+  /** The archived audit packs of one asset, newest first, without their contents. */
+  auditPacks(ref: string): AuditPackEntry[] {
+    const asset = this.asset(ref);
+    return this.db
+      .all(
+        `SELECT id, asset_id, period_from, period_to, sha256, bytes_sha256, size, created_by, created_by_id, created_at
+         FROM audit_packs WHERE asset_id = ? ORDER BY id DESC`,
+        asset.id,
+      )
+      .map(toAuditPackEntry);
+  }
+
+  /**
+   * One archived audit pack with its exact bytes. The bytes are checked against their stored
+   * digest on the way out, so a damaged row is an error rather than a different pack.
+   */
+  auditPack(ref: string, packId: number): AuditPackEntry & { bytes: Buffer } {
+    const asset = this.asset(ref);
+    const row = this.db.get("SELECT * FROM audit_packs WHERE id = ? AND asset_id = ?", packId, asset.id);
+    if (!row) throw new NotFound(`no archived audit pack ${packId} for this asset`);
+    const entry = toAuditPackEntry(row);
+    const bytes = gunzipSync(Buffer.from(String(row.body), "base64"));
+    if (createHash("sha256").update(bytes).digest("hex") !== entry.bytesSha256) {
+      throw new Error(`archived audit pack ${packId} does not match its stored digest`);
+    }
+    return { ...entry, bytes };
   }
 
   /**

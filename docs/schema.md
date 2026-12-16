@@ -339,6 +339,24 @@ a sync pass (also one that adds nothing, since the controls log runs to the read
 a rebuild, a reconciliation, a deleted register, a sign-off, an instructions import and a
 corporate action's reconciliation. An asset that has never been synced is always recomputed.
 
+### `audit_packs`
+
+Audit packs as they were generated and handed over (migration 15), so the exact pack can be
+downloaded again byte for byte. A trigger refuses any `UPDATE`; rows go only with their asset
+(`ON DELETE CASCADE`) or with the workspace.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | INTEGER | Autoincrement. |
+| `asset_id` | TEXT | FK `assets.id`, cascades. |
+| `period_from`, `period_to` | TEXT | The period the pack covers, as applied. |
+| `sha256` | TEXT | The pack's own content digest (its `sha256` field). |
+| `bytes_sha256` | TEXT | SHA-256 of the stored JSON bytes; checked on every download. |
+| `size` | INTEGER | Length of the JSON in bytes, before compression. |
+| `body` | TEXT | The JSON bytes, gzip-compressed and base64-encoded. |
+| `created_by`, `created_by_id` | TEXT, null | Who archived it. |
+| `created_at` | TEXT | The pack's `generatedAt`. |
+
 ## Control database (`control.db`)
 
 ```mermaid

@@ -97,6 +97,10 @@ describe("schema cascade deletion", () => {
         open_controls, open_actions, updated_at)
       VALUES ('A', '100', 1, 1, 0, 0, 0, 0, '2026-01-01'),
              ('B', '100', 1, 1, 0, 0, 0, 0, '2026-01-01');
+
+      INSERT INTO audit_packs (asset_id, period_from, period_to, sha256, bytes_sha256, size, body, created_at)
+      VALUES ('A', '2026-01-01', '2026-01-02', 'dA', 'bA', 2, 'e30=', '2026-01-02'),
+             ('B', '2026-01-01', '2026-01-02', 'dB', 'bB', 2, 'e30=', '2026-01-02');
     `);
 
     // Verify before deletion: each child table has 2 rows (one for A, one for B)

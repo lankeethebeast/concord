@@ -37,6 +37,7 @@ const ORG_MIGRATION_DIGESTS = [
   "bfad9e965fbd1e940f1a21f1f4834b7e8601bf0a891bb945cec734c3f642b994",
   "106dfc93f9440067a3f7b9045ce7389ea7409440490d9c059e00f90f596e1db5",
   "28743caac6abe8fc9008e045261e93007d585bfe550744169f8ee906c9f722fa",
+  "ea094a8afd9602a4ceb8ed2404abad5bad0714c8f5c3316084e94fb4209d41e5",
 ];
 const CONTROL_MIGRATION_DIGESTS = ["ba25bc5419cfcc376d2e7ff027845b2da4b789d9c7e966424b70cdfbbb90a422"];
 
@@ -113,6 +114,9 @@ function probes(s: Seeded): Record<string, Probe> {
     "GET /api/assets/:id": p("GET", `/api/assets/${id}`),
     "PATCH /api/assets/:id": p("PATCH", `/api/assets/${id}`, { name: "stolen" }),
     "DELETE /api/assets/:id": p("DELETE", `/api/assets/${id}`),
+    "GET /api/assets/:id/audit-packs": p("GET", `/api/assets/${id}/audit-packs`),
+    "POST /api/assets/:id/audit-packs": p("POST", `/api/assets/${id}/audit-packs`, {}),
+    "GET /api/assets/:id/audit-packs/:packId": p("GET", `/api/assets/${id}/audit-packs/1`),
     "POST /api/assets/:id/sync": p("POST", `/api/assets/${id}/sync`),
     "POST /api/assets/:id/rebuild": p("POST", `/api/assets/${id}/rebuild`),
     "GET /api/assets/:id/holdings": p("GET", `/api/assets/${id}/holdings`),

@@ -49,6 +49,11 @@ Everything to date; Concord's history begins 2026-10 with the commits below.
 
 ### Added
 
+- Archive a generated audit pack (#580): `POST /api/assets/:id/audit-packs` stores the pack's
+  exact JSON bytes (compressed) with its digest, period, author and time;
+  `GET /api/assets/:id/audit-packs` lists them and `GET /api/assets/:id/audit-packs/:packId`
+  downloads the bytes unchanged. Archived packs are never updated. Schema: `ORG_MIGRATIONS`
+  entry 15 adds the `audit_packs` table.
 - A dividend paid in an asset nobody watches now watches that asset automatically as a hidden,
   flow-only asset, so the payments can be reconciled (#569). Schema: `ORG_MIGRATIONS` entry 11
   adds `assets.flow_only`.
