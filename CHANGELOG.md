@@ -49,6 +49,10 @@ Everything to date; Concord's history begins 2026-10 with the commits below.
 
 ### Added
 
+- Import preview (dry run) for registers, journals and instructions
+  (`POST /api/assets/:id/registers/preview`, `/journal/preview`, `/instructions/preview`): the same
+  parser and validation as the real import, with counts, the first parsed rows, the issues and, for
+  a register, the summary against chain state at its as-of time; nothing is written (#568).
 - A dividend paid in an asset nobody watches now watches that asset automatically as a hidden,
   flow-only asset, so the payments can be reconciled (#569). Schema: `ORG_MIGRATIONS` entry 11
   adds `assets.flow_only`.
