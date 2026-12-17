@@ -341,6 +341,32 @@ export function createApi(tenants: Tenants, auth: Auth, options: ApiOptions): Ho
           (await ws.reconcile(id(c), imported.registerId, actor)));
     return c.json({ ...imported, run }, imported.duplicate ? 200 : 201);
   });
+  priv.post("/assets/:id/registers/preview", async (c) => {
+    const input = await jsonBody<{ csv: string; asOf: string; rows?: number }>(c);
+    if (typeof input.csv !== "string" || typeof input.asOf !== "string") throw new Invalid("csv and asOf are required");
+    return c.json(c.var.ws.previewRegister(id(c), input, { ...(input.rows !== undefined ? { rows: input.rows } : {}) }));
+  });
+  priv.post("/assets/:id/journal/preview", async (c) => {
+    const input = await jsonBody<{ csv: string; mode?: "merge" | "replace"; allowPartial?: boolean; rows?: number }>(c);
+    if (typeof input.csv !== "string") throw new Invalid("csv is required");
+    return c.json(
+      c.var.ws.previewJournal(id(c), input.csv, {
+        ...(input.mode !== undefined ? { mode: input.mode } : {}),
+        ...(input.allowPartial !== undefined ? { allowPartial: input.allowPartial } : {}),
+        ...(input.rows !== undefined ? { rows: input.rows } : {}),
+      }),
+    );
+  });
+  priv.post("/assets/:id/instructions/preview", async (c) => {
+    const input = await jsonBody<{ csv: string; mode?: "merge" | "replace"; rows?: number }>(c);
+    if (typeof input.csv !== "string") throw new Invalid("csv is required");
+    return c.json(
+      c.var.ws.previewInstructions(id(c), input.csv, {
+        ...(input.mode !== undefined ? { mode: input.mode } : {}),
+        ...(input.rows !== undefined ? { rows: input.rows } : {}),
+      }),
+    );
+  });
   priv.delete("/assets/:id/registers/:registerId", (c) => {
     c.var.ws.deleteRegister(id(c), numeric(c, "registerId"));
     return c.json({ ok: true });

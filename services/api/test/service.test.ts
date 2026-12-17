@@ -471,6 +471,142 @@ describe("Concord", () => {
     await expect(concord.reconcile("FUND")).rejects.toThrow(new NotFound("no register imported for this asset"));
   });
 
+  describe("import preview (dry run)", () => {
+    const TABLES = ["registers", "register_positions", "runs", "journal", "instructions", "events", "holdings_checkpoints"];
+    const counts = () =>
+      Object.fromEntries(TABLES.map((t) => [t, concord.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${t}`)!.n]));
+
+    it("previews a register with the would-be summary against chain at asOf and writes nothing", async () => {
+      await concord.sync("FUND");
+      const csv = `holder_id,holder_name,account,units\nA,Alice,${h1},90\nB,Bob,${h2},50\nC,,not-an-account,x\n`;
+      const before = counts();
+
+      const preview = concord.previewRegister("FUND", { csv, asOf: at(40) }, { rows: 1 });
+
+      expect(counts()).toEqual(before);
+      expect(preview).toMatchObject({ asOf: at(40), positions: 2, duplicate: false, chainBehind: false });
+      expect(preview.issues.length).toBeGreaterThan(0);
+      expect(preview.rows).toEqual([{ holderId: "A", holderName: "Alice", account: h1, units: "90", status: null }]);
+
+      // Same parser, same numbers as a real import and reconciliation of the same file.
+      const imported = concord.importRegister("FUND", { csv, asOf: at(40) });
+      expect(imported.issues).toEqual(preview.issues);
+      expect(imported.positions).toBe(preview.positions);
+      const run = await concord.reconcile("FUND", imported.registerId);
+      expect(preview.summary).toEqual({
+        chainSupply: run.summary.chainSupply,
+        registerTotal: run.summary.registerTotal,
+        supplyDifference: run.summary.supplyDifference,
+        unmappedUnits: run.summary.unmappedUnits,
+        chainHolders: run.summary.chainHolders,
+        registerHolders: run.summary.registerHolders,
+        breakCount: run.summary.breakCount,
+      });
+      expect(preview.summary.registerTotal).toBe("140");
+
+      // Previewing the stored file again flags it as a duplicate, still without writing.
+      const afterImport = counts();
+      expect(concord.previewRegister("FUND", { csv, asOf: at(40) }).duplicate).toBe(true);
+      expect(counts()).toEqual(afterImport);
+    });
+
+    it("applies the import's register validation", () => {
+      const tooFarAhead = new Date(Date.now() + 6 * 60_000).toISOString();
+      expect(() =>
+        concord.previewRegister("FUND", { csv: `holder_id,account,units\nA,${h1},90\n`, asOf: tooFarAhead }),
+      ).toThrow(new Invalid("asOf cannot be more than 5 minutes in the future"));
+      expect(() => concord.previewRegister("FUND", { csv: "holder_id,account,units\n", asOf: at(40) })).toThrow(
+        new Invalid("register has no usable rows"),
+      );
+      expect(() =>
+        concord.previewRegister("FUND", { csv: `holder_id,account,units\nA,${h1},90\n`, asOf: at(40) }, { rows: -1 }),
+      ).toThrow(Invalid);
+    });
+
+    it("previews a journal with the counts the import would report and writes nothing", () => {
+      concord.importJournal(
+        "FUND",
+        `ref,date,type,from_account,to_account,units\nJ1,${at(3)},issue,,${h1},100\nJ2,${at(3)},issue,,${h2},50\n`,
+      );
+      const csv = `ref,date,type,from_account,to_account,units\nJ2,${at(4)},issue,,${h2},70\nJ3,${at(5)},issue,,${h1},20\nJ4,${at(6)},bogus,,${h1},1\n`;
+      const before = counts();
+
+      const merge = concord.previewJournal("FUND", csv);
+      const replace = concord.previewJournal("FUND", csv, { mode: "replace", allowPartial: true, rows: 1 });
+
+      expect(counts()).toEqual(before);
+      expect(merge).toMatchObject({ mode: "merge", entries: 2, added: 1, replaced: 1, removed: 0 });
+      expect(merge.issues).toHaveLength(1);
+      expect(merge.rows.map((r) => r.ref)).toEqual(["J2", "J3"]);
+      expect(merge.rows[0]).toMatchObject({ type: "issue", to: h2, units: "70", from: null, txHash: null });
+      expect(replace).toMatchObject({ mode: "replace", entries: 2, added: 1, replaced: 1, removed: 1 });
+      expect(replace.rows).toHaveLength(1);
+      expect(() => concord.previewJournal("FUND", csv, { mode: "replace" })).toThrow(/parse errors/);
+
+      const imported = concord.importJournal("FUND", csv, { mode: "replace", allowPartial: true });
+      expect(imported).toMatchObject({ entries: 2, added: 1, replaced: 1, removed: 1, issues: replace.issues });
+    });
+
+    it("previews instructions with the counts the import would report and writes nothing", () => {
+      concord.importInstructions("FUND", `ref,type,account,units,issued_at\nI1,freeze,${h2},,${at(19)}\nI2,freeze,${h1},,${at(19)}\n`);
+      const csv = `ref,type,account,units,issued_at\nI2,unfreeze,${h1},,${at(21)}\nI3,clawback,${h2},5,${at(29)}\n`;
+      const before = counts();
+
+      const merge = concord.previewInstructions("FUND", csv);
+      const replace = concord.previewInstructions("FUND", csv, { mode: "replace" });
+
+      expect(counts()).toEqual(before);
+      expect(merge).toMatchObject({ mode: "merge", instructions: 2, added: 1, replaced: 1, removed: 0, issues: [] });
+      expect(merge.rows[1]).toEqual({
+        ref: "I3",
+        type: "clawback",
+        account: h2,
+        units: "5",
+        issuedAt: at(29),
+        approvedBy: null,
+        reason: null,
+      });
+      expect(replace).toMatchObject({ added: 1, replaced: 1, removed: 1 });
+      expect(() =>
+        concord.previewInstructions("FUND", `ref,type,account,units,issued_at\nI9,bogus,${h1},,${at(1)}\n`, {
+          mode: "replace",
+        }),
+      ).toThrow(/replace mode refused/);
+
+      expect(concord.importInstructions("FUND", csv, { mode: "replace" })).toMatchObject({
+        instructions: 2,
+        added: 1,
+        replaced: 1,
+        removed: 1,
+      });
+    });
+
+    it("serves the previews over the API without storing anything", async () => {
+      const h = harness();
+      const owner = await new Client(h.app).signUp("preview@example.test", "Preview Org", "Pat");
+      const asset = await owner.json<{ id: string }>("/api/assets", {
+        body: { network: "testnet", asset: `PREV:${key()}`, fromLedger: 1 },
+      });
+      const register = await owner.call(`/api/assets/${asset.id}/registers/preview`, {
+        body: { csv: `holder_id,account,units\nA,${h1},90\n`, asOf: at(40) },
+      });
+      expect(register.status).toBe(200);
+      expect(await register.json()).toMatchObject({ positions: 1, duplicate: false, summary: { registerTotal: "90" } });
+      const journal = await owner.json<{ entries: number }>(`/api/assets/${asset.id}/journal/preview`, {
+        body: { csv: `ref,date,type,from_account,to_account,units\nJ1,${at(3)},issue,,${h1},100\n` },
+      });
+      expect(journal.entries).toBe(1);
+      const instructions = await owner.json<{ instructions: number }>(`/api/assets/${asset.id}/instructions/preview`, {
+        body: { csv: `ref,type,account,units,issued_at\nI1,freeze,${h1},,${at(19)}\n` },
+      });
+      expect(instructions.instructions).toBe(1);
+      expect(await owner.json<unknown[]>(`/api/assets/${asset.id}/registers`)).toEqual([]);
+      expect(
+        (await owner.call(`/api/assets/${asset.id}/registers/preview`, { body: { csv: "x" } })).status,
+      ).toBe(400);
+    });
+  });
+
   it("defaults to the latest register by as-of time rather than import order", async () => {
     const csv = `holder_id,account,units\nA,${h1},90\nB,${h2},55\n`;
     const latest = concord.importRegister("FUND", { csv, asOf: at(40) });

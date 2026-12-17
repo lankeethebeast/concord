@@ -82,3 +82,114 @@ describe("SessionProvider unauthorized handling", () => {
     await waitFor(() => expect(remove.mock.calls.some(([type]) => type === UNAUTHORIZED)).toBe(true));
   });
 });
+
+describe("SessionProvider boot sequence", () => {
+  /** A fetch whose answers the test releases one at a time, recording the order of requests. */
+  function controlledFetch() {
+    const order: string[] = [];
+    const pending = new Map<string, (r: Response) => void>();
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      const path = String(url);
+      order.push(path);
+      return new Promise<Response>((resolve) => pending.set(path, resolve));
+    }));
+    const answer = (path: string, status: number, body: unknown) => {
+      const resolve = pending.get(path);
+      if (!resolve) throw new Error(`${path} was not requested`);
+      resolve(new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      }));
+    };
+    return { order, answer };
+  }
+
+  function mountBoot() {
+    return render(
+      <SessionProvider fallback={(error) => <div data-testid="fallback">{error ?? "starting"}</div>}>
+        <SessionView />
+      </SessionProvider>,
+    );
+  }
+
+  beforeEach(() => {
+    showOrg(undefined);
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    showOrg(undefined);
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("shows the fallback until config and then session have both answered, and signs in", async () => {
+    const { order, answer } = controlledFetch();
+    mountBoot();
+    expect(screen.getByTestId("fallback")).toHaveTextContent("starting");
+    expect(order).toEqual(["/api/auth/config"]);
+
+    await act(async () => answer("/api/auth/config", 200, config));
+    // Session is asked only after config, and the fallback stays until it answers.
+    await waitFor(() => expect(order).toEqual(["/api/auth/config", "/api/auth/session"]));
+    expect(screen.getByTestId("fallback")).toHaveTextContent("starting");
+
+    await act(async () => answer("/api/auth/session", 200, { me }));
+    expect(await screen.findByTestId("email")).toHaveTextContent("owner@example.com");
+    expect(screen.queryByTestId("fallback")).toBeNull();
+
+    // showOrg received the signed-in org: later requests carry it.
+    const seen: { headers?: HeadersInit }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      seen.push({ headers: init?.headers });
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    }));
+    await api("/probe");
+    expect(seen[0]?.headers).toHaveProperty("x-concord-org", "org-one");
+  });
+
+  it("renders the children with no user when the session answers me: null", async () => {
+    const { answer } = controlledFetch();
+    mountBoot();
+    await act(async () => answer("/api/auth/config", 200, config));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    await act(async () => answer("/api/auth/session", 200, { me: null }));
+
+    expect(await screen.findByTestId("email")).toHaveTextContent("signed-out");
+    expect(screen.queryByTestId("fallback")).toBeNull();
+  });
+
+  it("shows the config error in the fallback and never asks for the session", async () => {
+    const { order, answer } = controlledFetch();
+    mountBoot();
+    await act(async () => answer("/api/auth/config", 500, { error: "Config is unavailable" }));
+
+    await waitFor(() => expect(screen.getByTestId("fallback")).toHaveTextContent("Config is unavailable"));
+    expect(order).toEqual(["/api/auth/config"]);
+    expect(screen.queryByTestId("email")).toBeNull();
+  });
+
+  it("shows the session error in the fallback when config succeeded", async () => {
+    const { answer } = controlledFetch();
+    mountBoot();
+    await act(async () => answer("/api/auth/config", 200, config));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    await act(async () => answer("/api/auth/session", 503, { error: "Session store is down" }));
+
+    await waitFor(() => expect(screen.getByTestId("fallback")).toHaveTextContent("Session store is down"));
+    expect(screen.queryByTestId("email")).toBeNull();
+  });
+
+  it("removes the legacy concord.token and concord.author keys", async () => {
+    localStorage.setItem("concord.token", "old-shared-token");
+    localStorage.setItem("concord.author", "someone");
+    localStorage.setItem("unrelated", "kept");
+    controlledFetch();
+
+    mountBoot();
+
+    expect(localStorage.getItem("concord.token")).toBeNull();
+    expect(localStorage.getItem("concord.author")).toBeNull();
+    expect(localStorage.getItem("unrelated")).toBe("kept");
+  });
+});
