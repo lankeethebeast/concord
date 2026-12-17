@@ -263,7 +263,11 @@ CREATE TABLE asset_stats (
   updated_at TEXT NOT NULL
 );
 `,
-  // v15: who imported, deleted, signed off and watched what. No foreign key on purpose: deleting
+  // v15: an archived asset keeps its history and books read-only and is no longer indexed; NULL means active
+  `
+ALTER TABLE assets ADD COLUMN archived_at TEXT;
+`,
+  // v16: who imported, deleted, signed off and watched what. No foreign key on purpose: deleting
   // an asset must leave its trail behind, so rows are never updated or cascaded away.
   `
 CREATE TABLE activity (
