@@ -166,15 +166,47 @@ describe("databases written by earlier builds", () => {
     });
   });
 
-  it("adds an empty audit pack archive to a v14 workspace database", () => {
+  it("leaves every asset of a v14 workspace database active", () => {
     upgraded("org-v14.db", ORG_MIGRATIONS, (db) => {
+      expect(db.get("SELECT archived_at FROM assets WHERE id = 'usd-mainnet'")).toEqual({ archived_at: null });
+    });
+  });
+
+  it("opens the v15 workspace database and keeps its archived asset", () => {
+    upgraded("org-v15.db", ORG_MIGRATIONS, (db) => {
+      expect(db.get<{ value: string }>("SELECT value FROM meta WHERE key = 'fixture'")?.value).toBe("org-v15");
+      expect(db.get("SELECT archived_at FROM assets WHERE id = 'usd-mainnet'")).toEqual({
+        archived_at: "2024-02-01T00:00:00Z",
+      });
+    });
+  });
+
+  it("adds an empty activity log to a v15 workspace database", () => {
+    upgraded("org-v15.db", ORG_MIGRATIONS, (db) => {
+      expect(db.get<{ n: number }>("SELECT COUNT(*) AS n FROM activity")?.n).toBe(0);
+    });
+  });
+
+  it("opens the v16 workspace database and keeps the activity of a deleted asset", () => {
+    upgraded("org-v16.db", ORG_MIGRATIONS, (db) => {
+      expect(db.get<{ value: string }>("SELECT value FROM meta WHERE key = 'fixture'")?.value).toBe("org-v16");
+      expect(db.get("SELECT action, asset_id, actor_label FROM activity")).toEqual({
+        action: "asset.unwatch",
+        asset_id: "gone-asset",
+        actor_label: "Alice",
+      });
+    });
+  });
+
+  it("adds an empty audit pack archive to a v16 workspace database", () => {
+    upgraded("org-v16.db", ORG_MIGRATIONS, (db) => {
       expect(db.get<{ n: number }>("SELECT COUNT(*) AS n FROM audit_packs")?.n).toBe(0);
     });
   });
 
-  it("opens the v15 workspace database and keeps its archived audit pack", () => {
-    upgraded("org-v15.db", ORG_MIGRATIONS, (db) => {
-      expect(db.get<{ value: string }>("SELECT value FROM meta WHERE key = 'fixture'")?.value).toBe("org-v15");
+  it("opens the v17 workspace database and keeps its archived audit pack", () => {
+    upgraded("org-v17.db", ORG_MIGRATIONS, (db) => {
+      expect(db.get<{ value: string }>("SELECT value FROM meta WHERE key = 'fixture'")?.value).toBe("org-v17");
       expect(db.get("SELECT asset_id, sha256, created_by FROM audit_packs")).toEqual({
         asset_id: "usd-mainnet",
         sha256: "packdigest",

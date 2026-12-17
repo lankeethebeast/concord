@@ -63,6 +63,7 @@ A pack covers the window `[from, to]`. Both bounds are inclusive.
 | `holdings`                               | No. State of the ledger as of `to`                  | n/a              |
 | `controls.summary`, `.pending`, `.unverifiable`, `.breaks` | Yes. Recomputed from the records that remain | as `controls.records`, and the instruction's `issuedAt` |
 | `signoffHistory`                         | No. The whole trail, whatever the period            | n/a              |
+| `activity`                               | No. The whole trail, whatever the period            | n/a              |
 
 `holdings` is the derived ledger state at `to`. It is not limited by `from`.
 
@@ -87,6 +88,7 @@ _Source: `services/api/src/concord.ts`, `auditExport` (`inPeriod = (t) => t >= f
 | `controls`         | The controls log: `asOf`, `summary`, `records`, `pending`, `breaks`, `openBreaks`. `records` is filtered by period and listed newest first                                                                                         |
 | `signoffHistory`   | Every sign-off change, oldest first: `scope`, `key`, `fingerprint`, `status`, `note`, `author`, `at`. A break acknowledged by one person and resolved by another shows both entries.  Not narrowed by the period                              |
 | `events`           | Indexed ledger events closed in the period, in ascending `id` order                                                                                                                                                                |
+| `activity`         | The asset's activity log, oldest first: `id`, `at`, `actorId`, `actorLabel`, `action`, `subject`, `detail` (imports, deletions, rebuilds, corporate action creation and voiding, sign-offs, assignments, watch and unwatch). Not narrowed by the period. Absent from packs generated before it was added |
 
 ### History coverage
 

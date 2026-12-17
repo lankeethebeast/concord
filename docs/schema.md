@@ -91,6 +91,7 @@ One row per watched asset.
 | `created_by` | TEXT, null | Label of the actor who started watching (`cli:<user>` or a session's person). |
 | `created_at` | TEXT | |
 | `flow_only` | INTEGER | `1` for a dividend's pay asset that Concord watched on its own so the payments can be seen (migration 11). Hidden from the asset list; watching it explicitly makes it a normal asset. |
+| `archived_at` | TEXT, null | When the asset was archived (migration 15). An archived asset is not indexed, does not count towards the watch limit, and its history, books, runs and exports stay readable but cannot be changed. `NULL` means active. |
 
 ### `events`
 
@@ -339,9 +340,26 @@ a sync pass (also one that adds nothing, since the controls log runs to the read
 a rebuild, a reconciliation, a deleted register, a sign-off, an instructions import and a
 corporate action's reconciliation. An asset that has never been synced is always recomputed.
 
+### `activity`
+
+Who imported, deleted, signed off and watched what (migration 16). Rows are only ever inserted.
+The table has no foreign key, so deleting an asset leaves its rows, including the
+`asset.unwatch` row that records the deletion. Read with `GET /api/activity?asset=&limit=&before=`;
+each asset's rows are also in its audit pack as `activity`.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | INTEGER | Autoincrement; newest is highest. `before` pages on it. |
+| `at` | TEXT | When it happened. |
+| `actor_id`, `actor_label` | TEXT, null | The member who did it; `NULL` for the CLI and automatic changes. |
+| `action` | TEXT | `asset.watch`, `asset.unwatch`, `asset.rebuild`, `register.import`, `register.delete`, `journal.import`, `journal.delete`, `instructions.import`, `instruction.delete`, `action.create`, `action.void`, `note.set`, `break.assign`. |
+| `asset_id` | TEXT, null | The asset concerned. Not a foreign key. |
+| `subject` | TEXT | What was acted on, e.g. `register 3`, `break <key>`, `corporate action 2`. |
+| `detail` | TEXT (JSON) | Action-specific facts, e.g. a file's `sha256` and counts, a sign-off's `status`, a void `reason`. |
+
 ### `audit_packs`
 
-Audit packs as they were generated and handed over (migration 15), so the exact pack can be
+Audit packs as they were generated and handed over (migration 17), so the exact pack can be
 downloaded again byte for byte. A trigger refuses any `UPDATE`; rows go only with their asset
 (`ON DELETE CASCADE`) or with the workspace.
 

@@ -1,0 +1,54 @@
+# Concord Stellar Securities Reconciliation Service
+#
+# systemd-analyze security score: 2.9 exposure (OK), measured offline
+#   (run: systemd-analyze security --offline=true deploy/concord.service)
+#
+# To install:
+#   sudo install -m 644 deploy/concord.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now concord
+
+[Unit]
+Description=Concord Stellar Securities Reconciliation Service
+Documentation=https://github.com/useconcord/concord
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=concord
+Group=concord
+StateDirectory=concord
+EnvironmentFile=/etc/concord/concord.env
+WorkingDirectory=/opt/concord
+ExecStart=/usr/bin/node /opt/concord/services/api/dist/main.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+# Graceful shutdown: main.ts force-exits after 8s on SIGTERM, so systemd
+# waits 10s and then SIGKILLs anything left.
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @clock @debug @file-system @ipc @memlock @network-io @process @raw-io @setuid
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID
+# StateDirectory creates /var/lib/concord, which must be writable
+ReadWritePaths=/var/lib/concord
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

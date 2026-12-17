@@ -472,6 +472,142 @@ describe("Concord", () => {
     await expect(concord.reconcile("FUND")).rejects.toThrow(new NotFound("no register imported for this asset"));
   });
 
+  describe("import preview (dry run)", () => {
+    const TABLES = ["registers", "register_positions", "runs", "journal", "instructions", "events", "holdings_checkpoints"];
+    const counts = () =>
+      Object.fromEntries(TABLES.map((t) => [t, concord.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${t}`)!.n]));
+
+    it("previews a register with the would-be summary against chain at asOf and writes nothing", async () => {
+      await concord.sync("FUND");
+      const csv = `holder_id,holder_name,account,units\nA,Alice,${h1},90\nB,Bob,${h2},50\nC,,not-an-account,x\n`;
+      const before = counts();
+
+      const preview = concord.previewRegister("FUND", { csv, asOf: at(40) }, { rows: 1 });
+
+      expect(counts()).toEqual(before);
+      expect(preview).toMatchObject({ asOf: at(40), positions: 2, duplicate: false, chainBehind: false });
+      expect(preview.issues.length).toBeGreaterThan(0);
+      expect(preview.rows).toEqual([{ holderId: "A", holderName: "Alice", account: h1, units: "90", status: null }]);
+
+      // Same parser, same numbers as a real import and reconciliation of the same file.
+      const imported = concord.importRegister("FUND", { csv, asOf: at(40) });
+      expect(imported.issues).toEqual(preview.issues);
+      expect(imported.positions).toBe(preview.positions);
+      const run = await concord.reconcile("FUND", imported.registerId);
+      expect(preview.summary).toEqual({
+        chainSupply: run.summary.chainSupply,
+        registerTotal: run.summary.registerTotal,
+        supplyDifference: run.summary.supplyDifference,
+        unmappedUnits: run.summary.unmappedUnits,
+        chainHolders: run.summary.chainHolders,
+        registerHolders: run.summary.registerHolders,
+        breakCount: run.summary.breakCount,
+      });
+      expect(preview.summary.registerTotal).toBe("140");
+
+      // Previewing the stored file again flags it as a duplicate, still without writing.
+      const afterImport = counts();
+      expect(concord.previewRegister("FUND", { csv, asOf: at(40) }).duplicate).toBe(true);
+      expect(counts()).toEqual(afterImport);
+    });
+
+    it("applies the import's register validation", () => {
+      const tooFarAhead = new Date(Date.now() + 6 * 60_000).toISOString();
+      expect(() =>
+        concord.previewRegister("FUND", { csv: `holder_id,account,units\nA,${h1},90\n`, asOf: tooFarAhead }),
+      ).toThrow(new Invalid("asOf cannot be more than 5 minutes in the future"));
+      expect(() => concord.previewRegister("FUND", { csv: "holder_id,account,units\n", asOf: at(40) })).toThrow(
+        new Invalid("register has no usable rows"),
+      );
+      expect(() =>
+        concord.previewRegister("FUND", { csv: `holder_id,account,units\nA,${h1},90\n`, asOf: at(40) }, { rows: -1 }),
+      ).toThrow(Invalid);
+    });
+
+    it("previews a journal with the counts the import would report and writes nothing", () => {
+      concord.importJournal(
+        "FUND",
+        `ref,date,type,from_account,to_account,units\nJ1,${at(3)},issue,,${h1},100\nJ2,${at(3)},issue,,${h2},50\n`,
+      );
+      const csv = `ref,date,type,from_account,to_account,units\nJ2,${at(4)},issue,,${h2},70\nJ3,${at(5)},issue,,${h1},20\nJ4,${at(6)},bogus,,${h1},1\n`;
+      const before = counts();
+
+      const merge = concord.previewJournal("FUND", csv);
+      const replace = concord.previewJournal("FUND", csv, { mode: "replace", allowPartial: true, rows: 1 });
+
+      expect(counts()).toEqual(before);
+      expect(merge).toMatchObject({ mode: "merge", entries: 2, added: 1, replaced: 1, removed: 0 });
+      expect(merge.issues).toHaveLength(1);
+      expect(merge.rows.map((r) => r.ref)).toEqual(["J2", "J3"]);
+      expect(merge.rows[0]).toMatchObject({ type: "issue", to: h2, units: "70", from: null, txHash: null });
+      expect(replace).toMatchObject({ mode: "replace", entries: 2, added: 1, replaced: 1, removed: 1 });
+      expect(replace.rows).toHaveLength(1);
+      expect(() => concord.previewJournal("FUND", csv, { mode: "replace" })).toThrow(/parse errors/);
+
+      const imported = concord.importJournal("FUND", csv, { mode: "replace", allowPartial: true });
+      expect(imported).toMatchObject({ entries: 2, added: 1, replaced: 1, removed: 1, issues: replace.issues });
+    });
+
+    it("previews instructions with the counts the import would report and writes nothing", () => {
+      concord.importInstructions("FUND", `ref,type,account,units,issued_at\nI1,freeze,${h2},,${at(19)}\nI2,freeze,${h1},,${at(19)}\n`);
+      const csv = `ref,type,account,units,issued_at\nI2,unfreeze,${h1},,${at(21)}\nI3,clawback,${h2},5,${at(29)}\n`;
+      const before = counts();
+
+      const merge = concord.previewInstructions("FUND", csv);
+      const replace = concord.previewInstructions("FUND", csv, { mode: "replace" });
+
+      expect(counts()).toEqual(before);
+      expect(merge).toMatchObject({ mode: "merge", instructions: 2, added: 1, replaced: 1, removed: 0, issues: [] });
+      expect(merge.rows[1]).toEqual({
+        ref: "I3",
+        type: "clawback",
+        account: h2,
+        units: "5",
+        issuedAt: at(29),
+        approvedBy: null,
+        reason: null,
+      });
+      expect(replace).toMatchObject({ added: 1, replaced: 1, removed: 1 });
+      expect(() =>
+        concord.previewInstructions("FUND", `ref,type,account,units,issued_at\nI9,bogus,${h1},,${at(1)}\n`, {
+          mode: "replace",
+        }),
+      ).toThrow(/replace mode refused/);
+
+      expect(concord.importInstructions("FUND", csv, { mode: "replace" })).toMatchObject({
+        instructions: 2,
+        added: 1,
+        replaced: 1,
+        removed: 1,
+      });
+    });
+
+    it("serves the previews over the API without storing anything", async () => {
+      const h = harness();
+      const owner = await new Client(h.app).signUp("preview@example.test", "Preview Org", "Pat");
+      const asset = await owner.json<{ id: string }>("/api/assets", {
+        body: { network: "testnet", asset: `PREV:${key()}`, fromLedger: 1 },
+      });
+      const register = await owner.call(`/api/assets/${asset.id}/registers/preview`, {
+        body: { csv: `holder_id,account,units\nA,${h1},90\n`, asOf: at(40) },
+      });
+      expect(register.status).toBe(200);
+      expect(await register.json()).toMatchObject({ positions: 1, duplicate: false, summary: { registerTotal: "90" } });
+      const journal = await owner.json<{ entries: number }>(`/api/assets/${asset.id}/journal/preview`, {
+        body: { csv: `ref,date,type,from_account,to_account,units\nJ1,${at(3)},issue,,${h1},100\n` },
+      });
+      expect(journal.entries).toBe(1);
+      const instructions = await owner.json<{ instructions: number }>(`/api/assets/${asset.id}/instructions/preview`, {
+        body: { csv: `ref,type,account,units,issued_at\nI1,freeze,${h1},,${at(19)}\n` },
+      });
+      expect(instructions.instructions).toBe(1);
+      expect(await owner.json<unknown[]>(`/api/assets/${asset.id}/registers`)).toEqual([]);
+      expect(
+        (await owner.call(`/api/assets/${asset.id}/registers/preview`, { body: { csv: "x" } })).status,
+      ).toBe(400);
+    });
+  });
+
   it("defaults to the latest register by as-of time rather than import order", async () => {
     const csv = `holder_id,account,units\nA,${h1},90\nB,${h2},55\n`;
     const latest = concord.importRegister("FUND", { csv, asOf: at(40) });
@@ -1943,6 +2079,31 @@ describe("Concord", () => {
     // require for every scope.
     expect([...new Set(keyPaths(pack))].sort()).toMatchInlineSnapshot(`
       [
+        "activity[]",
+        "activity[].action",
+        "activity[].actorId",
+        "activity[].actorLabel",
+        "activity[].at",
+        "activity[].detail.added",
+        "activity[].detail.asOf",
+        "activity[].detail.asset",
+        "activity[].detail.entries",
+        "activity[].detail.instructions",
+        "activity[].detail.issues",
+        "activity[].detail.label",
+        "activity[].detail.mode",
+        "activity[].detail.network",
+        "activity[].detail.positions",
+        "activity[].detail.recordTime",
+        "activity[].detail.removed",
+        "activity[].detail.replaced",
+        "activity[].detail.scope",
+        "activity[].detail.sha256",
+        "activity[].detail.source",
+        "activity[].detail.status",
+        "activity[].detail.type",
+        "activity[].id",
+        "activity[].subject",
         "asset.baselineLedger",
         "asset.code",
         "asset.decimals",
@@ -2558,6 +2719,240 @@ describe("Concord", () => {
     });
   });
 
+  describe("activity log", () => {
+    const ann = { id: "u-ann", label: "Ann <ann@example.test>" };
+    const bob = { id: "u-bob", label: "Bob <bob@example.test>" };
+
+    it("writes a row for each listed operation with who did it", async () => {
+      await concord.sync("FUND");
+      const pay = await concord.watchAsset({ network: "testnet", asset: `PAY:${issuer}`, fromLedger: 1 }, { actor: ann });
+      const { registerId } = concord.importRegister(
+        "FUND",
+        { csv: `holder_id,account,units\nA,${h1},80\nB,${h2},55\n`, asOf: at(40) },
+        ann,
+      );
+      const run = await concord.reconcile("FUND", registerId, ann);
+      concord.importJournal("FUND", `ref,date,type,from_account,to_account,units\nJ1,${at(3)},issue,,${h1},100\n`, {}, ann);
+      concord.deleteJournalEntry("FUND", "J1", bob);
+      concord.importInstructions("FUND", `ref,type,account,units,issued_at\nI1,freeze,${h2},,${at(19)}\n`, {}, ann);
+      concord.deleteInstruction("FUND", "I1", bob);
+      const brk = run.breaks[0]!;
+      concord.assignBreak("FUND", "recon", brk.key, bob, ann);
+      concord.setNote("FUND", "recon", brk.key, { fingerprint: brk.fingerprint, status: "acknowledged", note: "seen" }, bob);
+      const action = await concord.createAction(
+        "FUND",
+        { type: "split", recordTime: at(30), num: "2", den: "1" },
+        ann,
+      );
+      await concord.voidAction(action.id, "entered twice", bob);
+      concord.deleteRegister("FUND", registerId, bob);
+      await concord.rebuild("FUND", { actor: ann, defer: true });
+      await concord.unwatchAsset(pay.id, bob);
+
+      const rows = concord.activity().reverse();
+      expect(rows.map((r) => [r.action, r.actorLabel])).toEqual([
+        // The fixture's own watch of FUND, with no member behind it.
+        ["asset.watch", null],
+        ["asset.watch", ann.label],
+        ["register.import", ann.label],
+        ["journal.import", ann.label],
+        ["journal.delete", bob.label],
+        ["instructions.import", ann.label],
+        ["instruction.delete", bob.label],
+        ["break.assign", ann.label],
+        ["note.set", bob.label],
+        ["action.create", ann.label],
+        ["action.void", bob.label],
+        ["register.delete", bob.label],
+        ["asset.rebuild", ann.label],
+        ["asset.unwatch", bob.label],
+      ]);
+      expect(rows.find((r) => r.action === "register.import")).toMatchObject({
+        actorId: ann.id,
+        assetId,
+        subject: `register ${registerId}`,
+        detail: { asOf: at(40), positions: 2, issues: 0 },
+      });
+      expect(rows.find((r) => r.action === "note.set")).toMatchObject({
+        subject: `break ${brk.key}`,
+        detail: { scope: "recon", status: "acknowledged" },
+      });
+      expect(rows.find((r) => r.action === "action.void")?.detail).toEqual({ reason: "entered twice" });
+      expect(rows.find((r) => r.action === "register.delete")?.detail).toEqual({ runs: 1 });
+
+      // Per asset, newest first, paged by id.
+      const fund = concord.activity("FUND");
+      expect(fund.every((r) => r.assetId === assetId)).toBe(true);
+      expect(fund).toHaveLength(12);
+      const page = concord.activity("FUND", { limit: 3 });
+      expect(page.map((r) => r.action)).toEqual(["asset.rebuild", "register.delete", "action.void"]);
+      expect(concord.activity("FUND", { limit: 2, before: page[2]!.id }).map((r) => r.action)).toEqual([
+        "action.create",
+        "note.set",
+      ]);
+    });
+
+    it("keeps an asset's rows, and the deletion itself, after the asset is deleted", async () => {
+      concord.importRegister("FUND", { csv: `holder_id,account,units\nA,${h1},90\n`, asOf: at(40) }, ann);
+      await concord.unwatchAsset("FUND", bob);
+
+      expect(() => concord.asset(assetId)).toThrow(NotFound);
+      const rows = concord.activity(assetId);
+      expect(rows.map((r) => r.action)).toEqual(["asset.unwatch", "register.import", "asset.watch"]);
+      expect(rows[0]).toMatchObject({ actorLabel: bob.label, subject: "asset FUND", detail: { registers: 1 } });
+      // The table has no foreign key, so nothing cascaded away.
+      expect(concord.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM activity WHERE asset_id = ?", assetId)?.n).toBe(3);
+    });
+
+    it("does not log refused or idempotent operations", () => {
+      const csv = `holder_id,account,units\nA,${h1},90\n`;
+      concord.importRegister("FUND", { csv, asOf: at(40) }, ann);
+      // The same bytes at the same instant are the same register: no second import happened.
+      concord.importRegister("FUND", { csv, asOf: at(40) }, ann);
+      expect(() => concord.deleteJournalEntry("FUND", "NOPE", bob)).toThrow(NotFound);
+      expect(() => concord.deleteRegister("FUND", 999, bob)).toThrow(NotFound);
+      expect(concord.activity().map((r) => r.action)).toEqual(["register.import", "asset.watch"]);
+    });
+
+    it("carries the asset's activity in the audit pack, which still validates", async () => {
+      await concord.sync("FUND");
+      concord.importRegister("FUND", { csv: `holder_id,account,units\nA,${h1},90\n`, asOf: at(40) }, ann);
+      const pack = concord.auditExport("FUND");
+      expect(pack.activity.map((a) => a.action)).toEqual(["asset.watch", "register.import"]);
+      expect(pack.activity[1]).toMatchObject({ actorId: ann.id, actorLabel: ann.label, subject: "register 1" });
+      expect(pack.activity[0]).not.toHaveProperty("assetId");
+      expect(validateAuditPack(pack), JSON.stringify(validateAuditPack.errors)).toBe(true);
+      expect(verifyPack(JSON.parse(JSON.stringify(pack))).digestValid).toBe(true);
+    });
+
+    it("serves the log over the API", async () => {
+      const h = harness();
+      const owner = await new Client(h.app).signUp("activity@example.test", "Activity Org", "Ama");
+      const asset = await owner.json<{ id: string }>("/api/assets", {
+        body: { network: "testnet", asset: `ACT:${key()}`, fromLedger: 1 },
+      });
+      await owner.json(`/api/assets/${asset.id}/journal`, {
+        body: { csv: `ref,date,type,from_account,to_account,units\nJ1,${at(3)},issue,,${h1},100\n` },
+      });
+      const rows = await owner.json<Array<{ action: string; actorLabel: string | null }>>(
+        `/api/activity?asset=${asset.id}&limit=1`,
+      );
+      expect(rows).toEqual([expect.objectContaining({ action: "journal.import", actorLabel: expect.stringContaining("Ama") })]);
+    });
+  });
+
+  describe("archived assets", () => {
+    it("keeps an archived asset's history and books readable but refuses every change", async () => {
+      await concord.sync("FUND");
+      // A holds 90 on chain; the register's 80 leaves a break to try to sign off.
+      concord.importRegister("FUND", { csv: `holder_id,account,units\nA,${h1},80\nB,${h2},55\n`, asOf: at(40) });
+      const run = await concord.reconcile("FUND");
+      expect(run.breaks.length).toBeGreaterThan(0);
+      concord.importJournal("FUND", `ref,date,type,from_account,to_account,units\nJ1,${at(3)},issue,,${h1},100\n`);
+      concord.importInstructions("FUND", `ref,type,account,units,issued_at\nI1,freeze,${h2},,${at(19)}\n`);
+      const supply = concord.holdings("FUND").supply;
+      const events = concord.events("FUND").length;
+      const breaksCsv = concord.exportCsv("FUND", "breaks");
+
+      const archived = await concord.archiveAsset("FUND");
+      expect(archived.archivedAt).toEqual(expect.any(String));
+      // Archiving twice keeps the first time.
+      expect((await concord.archiveAsset("FUND")).archivedAt).toBe(archived.archivedAt);
+
+      // Readable: history, books, runs and exports.
+      expect(concord.holdings("FUND").supply).toBe(supply);
+      expect(concord.events("FUND")).toHaveLength(events);
+      expect(concord.registers("FUND")).toHaveLength(1);
+      expect(concord.runs("FUND")[0]).toMatchObject({ id: run.id });
+      expect(concord.journalEntries("FUND")).toHaveLength(1);
+      expect(concord.instructionList("FUND")).toHaveLength(1);
+      expect(concord.exportCsv("FUND", "breaks")).toBe(breaksCsv);
+
+      // Read-only: every change is refused and nothing moves.
+      const readOnly = /archived and read-only/;
+      expect(() => concord.importRegister("FUND", { csv: `holder_id,account,units\nA,${h1},1\n`, asOf: at(50) })).toThrow(readOnly);
+      expect(() => concord.importJournal("FUND", `ref,date,type,from_account,to_account,units\nJ2,${at(3)},issue,,${h1},1\n`)).toThrow(readOnly);
+      expect(() => concord.importInstructions("FUND", `ref,type,account,units,issued_at\nI2,freeze,${h1},,${at(19)}\n`)).toThrow(readOnly);
+      expect(() => concord.deleteRegister("FUND", 1)).toThrow(readOnly);
+      expect(() => concord.deleteJournalEntry("FUND", "J1")).toThrow(readOnly);
+      expect(() => concord.deleteInstruction("FUND", "I1")).toThrow(readOnly);
+      expect(() => concord.updateAsset("FUND", { name: "Renamed" })).toThrow(readOnly);
+      const brk = run.breaks[0]!;
+      expect(() =>
+        concord.setNote("FUND", "recon", brk.key, { status: "acknowledged", note: "seen", fingerprint: brk.fingerprint }),
+      ).toThrow(readOnly);
+      expect(() => concord.assignBreak("FUND", "recon", brk.key, { id: "u1", label: "Ann" })).toThrow(readOnly);
+      await expect(concord.reconcile("FUND")).rejects.toThrow(readOnly);
+      await expect(concord.rebuild("FUND")).rejects.toThrow(readOnly);
+      expect(concord.registers("FUND")).toHaveLength(1);
+      expect(concord.runs("FUND")).toHaveLength(1);
+      expect(concord.journalEntries("FUND")).toHaveLength(1);
+      expect(concord.instructionList("FUND")).toHaveLength(1);
+      expect(concord.asset("FUND").name).toBe(archived.name);
+    });
+
+    it("is not indexed while archived and is outside the watch limit", async () => {
+      await concord.sync("FUND");
+      const before = concord.quotaAssetCount();
+      await concord.archiveAsset("FUND");
+      expect(concord.quotaAssetCount()).toBe(before - 1);
+
+      chain.advance(20);
+      chain.push(assetId, "mint", 110, { to: h3, amount: u(7) });
+      chain.calls = 0;
+      expect(await concord.syncAll()).not.toHaveProperty(assetId);
+      expect(chain.calls).toBe(0);
+      expect(() => concord.sync("FUND")).toThrow(/archived; unarchive it to resume indexing/);
+      expect(concord.events("FUND", { address: h3 })).toHaveLength(0);
+
+      // Unarchiving resumes indexing from where it stopped and counts against the limit again.
+      const resumed = await concord.unarchiveAsset("FUND");
+      expect(resumed.archivedAt).toBeUndefined();
+      expect(resumed.syncError).toBeUndefined();
+      expect(concord.quotaAssetCount()).toBe(before);
+      expect(concord.events("FUND", { address: h3 })).toHaveLength(1);
+      expect(() => concord.updateAsset("FUND", { name: "Renamed" })).not.toThrow();
+    });
+
+    it("shows the existing gap message when unarchived after a pause longer than the network keeps events", async () => {
+      await concord.sync("FUND");
+      await concord.archiveAsset("FUND");
+      chain.latest = 500_000;
+      chain.oldest = 400_000;
+      await concord.syncAll();
+
+      const resumed = await concord.unarchiveAsset("FUND");
+      expect(resumed.archivedAt).toBeUndefined();
+      expect(resumed.syncError).toMatch(/longer than the network keeps events/);
+      expect(resumed.syncError).toMatch(/Rebuild this asset/);
+    });
+
+    it("archives and unarchives over the API, owners only, within the watch limit", async () => {
+      const h = harness({ maxAssetsPerOrg: 1 });
+      const owner = await new Client(h.app).signUp("archive@example.test", "Archive Org", "Ola");
+      const first = await owner.json<{ id: string }>("/api/assets", {
+        body: { network: "testnet", asset: `ARCH:${key()}`, fromLedger: 1 },
+      });
+      const archived = await owner.json<{ archivedAt: string | null }>(`/api/assets/${first.id}/archive`, { body: {} });
+      expect(archived.archivedAt).toEqual(expect.any(String));
+      expect((await owner.call(`/api/assets/${first.id}/sync`, { body: {} })).status).toBe(400);
+      expect((await owner.call(`/api/assets/${first.id}`, { method: "PATCH", body: { name: "x" } })).status).toBe(400);
+
+      // The archived asset frees its place under the limit...
+      const second = await owner.json<{ id: string }>("/api/assets", {
+        body: { network: "testnet", asset: `LIVE:${key()}`, fromLedger: 1 },
+      });
+      // ...so it cannot come back while the workspace is full.
+      const full = await owner.call(`/api/assets/${first.id}/unarchive`, { body: {} });
+      expect(full.status).toBe(400);
+      expect(await full.text()).toMatch(/Stop watching one to unarchive this one/);
+
+      await owner.json(`/api/assets/${second.id}`, { method: "DELETE" });
+      const back = await owner.json<{ archivedAt?: string }>(`/api/assets/${first.id}/unarchive`, { body: {} });
+      expect(back.archivedAt).toBeUndefined();
+    });
+  });
+
   it("reports a gap instead of indexing across it", async () => {
     await concord.sync("FUND");
     chain.latest = 500_000;
@@ -2647,6 +3042,8 @@ describe("Concord", () => {
       ]),
     );
     for (const table of tables) {
+      // The activity log is kept on purpose: it records the deletion itself (#579).
+      if (table === "activity") continue;
       expect(
         concord.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE asset_id = ?`, assetId)!.n,
         table,

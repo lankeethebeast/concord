@@ -89,8 +89,8 @@ button. The four CSV sections are `holdings`, `events`, `controls` and `breaks`,
 
 - **The pack's top-level fields are:**
   - `generatedAt`, `generator` and `sha256`
-  - then `asset`, `period`, `holdings`, `reconciliations`, `corporateActions`, `controls` and
-    `events`
+  - then `asset`, `period`, `holdings`, `reconciliations`, `corporateActions`, `controls`,
+    `events` and `activity`
 - **The pack has no schema version field.** `generator` is the only version marker.
 - **`sha256` covers the content using RFC 8785 canonical JSON.** It is the SHA-256 digest of
   the pack serialised as RFC 8785 canonical JSON, excluding `sha256` and `generatedAt`.

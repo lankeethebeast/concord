@@ -53,7 +53,22 @@ Everything to date; Concord's history begins 2026-10 with the commits below.
   exact JSON bytes (compressed) with its digest, period, author and time;
   `GET /api/assets/:id/audit-packs` lists them and `GET /api/assets/:id/audit-packs/:packId`
   downloads the bytes unchanged. Archived packs are never updated. Schema: `ORG_MIGRATIONS`
-  entry 15 adds the `audit_packs` table.
+  entry 17 adds the `audit_packs` table.
+- A workspace activity log (#579): watching, unwatching and rebuilding an asset, register,
+  journal and instruction imports and deletions, corporate action creation and voiding, sign-offs
+  and break assignments each append a row with who did it and when. Read it with
+  `GET /api/activity` (optionally `?asset=`, `limit`, `before`); each asset's rows are in its
+  audit pack as `activity`. Deleting an asset keeps its rows. Schema: `ORG_MIGRATIONS` entry 16
+  adds the `activity` table.
+- Archive an asset instead of deleting it (#578): `POST /api/assets/:id/archive` and
+  `/unarchive` (owners only). An archived asset is skipped by `syncAll`, does not count towards
+  the watch limit, and keeps its history, books, runs and exports readable while refusing every
+  change. Unarchiving resumes indexing; after a pause longer than the network keeps events it
+  reports the usual gap message. Schema: `ORG_MIGRATIONS` entry 15 adds `assets.archived_at`.
+- Import preview (dry run) for registers, journals and instructions
+  (`POST /api/assets/:id/registers/preview`, `/journal/preview`, `/instructions/preview`): the same
+  parser and validation as the real import, with counts, the first parsed rows, the issues and, for
+  a register, the summary against chain state at its as-of time; nothing is written (#568).
 - A dividend paid in an asset nobody watches now watches that asset automatically as a hidden,
   flow-only asset, so the payments can be reconciled (#569). Schema: `ORG_MIGRATIONS` entry 11
   adds `assets.flow_only`.

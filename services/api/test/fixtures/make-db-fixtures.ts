@@ -195,6 +195,18 @@ build(join(outDir, "org-v14.db"), ORG_MIGRATIONS.slice(0, 14), (db) => {
 
 build(join(outDir, "org-v15.db"), ORG_MIGRATIONS.slice(0, 15), (db) => {
   db.exec("INSERT INTO meta (key, value) VALUES ('fixture', 'org-v15')");
+  db.exec(`INSERT INTO assets (id, network, code, issuer, name, decimals, start_mode, state, archived_at, created_at)
+    VALUES ('usd-mainnet', 'mainnet', 'USD', 'GISSUER1', 'US Dollar', 7, 'baseline', 'ready', '2024-02-01T00:00:00Z', '2024-01-01T00:00:00Z')`);
+});
+
+build(join(outDir, "org-v16.db"), ORG_MIGRATIONS.slice(0, 16), (db) => {
+  db.exec("INSERT INTO meta (key, value) VALUES ('fixture', 'org-v16')");
+  db.exec(`INSERT INTO activity (at, actor_id, actor_label, action, asset_id, subject, detail)
+    VALUES ('2024-01-02T00:00:00Z', 'u1', 'Alice', 'asset.unwatch', 'gone-asset', 'asset GONE', '{"events":3}')`);
+});
+
+build(join(outDir, "org-v17.db"), ORG_MIGRATIONS.slice(0, 17), (db) => {
+  db.exec("INSERT INTO meta (key, value) VALUES ('fixture', 'org-v17')");
   db.exec(`INSERT INTO assets (id, network, code, issuer, name, decimals, start_mode, state, created_at)
     VALUES ('usd-mainnet', 'mainnet', 'USD', 'GISSUER1', 'US Dollar', 7, 'baseline', 'ready', '2024-01-01T00:00:00Z')`);
   db.exec(`INSERT INTO audit_packs (asset_id, period_from, period_to, sha256, bytes_sha256, size, body, created_by, created_at)

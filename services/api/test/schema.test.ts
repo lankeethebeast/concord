@@ -12,13 +12,19 @@ function hasCascadePath(db: Db, table: string, root = "assets", visited = new Se
   );
 }
 
+/**
+ * Tables that must outlive the assets they mention, so they deliberately have no cascade path:
+ * the activity log records who deleted an asset, which a cascade would erase (#579).
+ */
+const RETAINED_AFTER_ASSET_DELETE = ["activity"];
+
 describe("schema cascade deletion", () => {
   it("ensures every child table in ORG_MIGRATIONS has a cascade path from assets", () => {
     const db = new Db(":memory:", ORG_MIGRATIONS);
     const tables = db
       .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
       .map((r) => r.name);
-    const childTables = tables.filter((t) => t !== "meta" && t !== "assets");
+    const childTables = tables.filter((t) => t !== "meta" && t !== "assets" && !RETAINED_AFTER_ASSET_DELETE.includes(t));
 
     expect(childTables.length).toBeGreaterThan(0);
     for (const table of childTables) {
@@ -37,7 +43,7 @@ describe("schema cascade deletion", () => {
     const tables = db
       .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
       .map((r) => r.name);
-    const childTables = tables.filter((t) => t !== "meta" && t !== "assets");
+    const childTables = tables.filter((t) => t !== "meta" && t !== "assets" && !RETAINED_AFTER_ASSET_DELETE.includes(t));
 
     // Insert assets A and B
     db.raw.exec(`
@@ -109,8 +115,13 @@ describe("schema cascade deletion", () => {
       expect(count, `expected table ${table} to have 2 rows before delete`).toBe(2);
     }
 
+    db.raw.exec(`INSERT INTO activity (at, action, asset_id, subject) VALUES ('2026-01-01', 'register.import', 'A', 'register 1')`);
+
     // Delete asset A
     db.raw.exec("DELETE FROM assets WHERE id = 'A'");
+
+    // The activity log keeps asset A's rows.
+    expect(db.all("SELECT asset_id FROM activity")).toEqual([{ asset_id: "A" }]);
 
     // Verify asset A is gone and asset B remains
     expect(db.all("SELECT id FROM assets WHERE id = 'A'")).toHaveLength(0);

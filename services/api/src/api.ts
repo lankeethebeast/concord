@@ -264,8 +264,23 @@ export function createApi(tenants: Tenants, auth: Auth, options: ApiOptions): Ho
   );
   priv.delete("/assets/:id", async (c) => {
     owner(c);
-    await c.var.ws.unwatchAsset(id(c));
+    await c.var.ws.unwatchAsset(id(c), c.var.actor);
     return c.json({ ok: true });
+  });
+  priv.post("/assets/:id/archive", async (c) => {
+    owner(c);
+    const { ws } = c.var;
+    return c.json(ws.assetSummary(await ws.archiveAsset(id(c))));
+  });
+  priv.post("/assets/:id/unarchive", async (c) => {
+    owner(c);
+    const { ws } = c.var;
+    // Unarchiving resumes indexing, so the asset counts towards the watch limit again.
+    if (ws.asset(id(c)).archivedAt && ws.quotaAssetCount() >= options.maxAssetsPerOrg) {
+      throw new Invalid(`A workspace can watch ${options.maxAssetsPerOrg} assets. Stop watching one to unarchive this one.`);
+    }
+    throttle(c, "sync", 60, 10 * 60_000);
+    return c.json(ws.assetSummary(await ws.unarchiveAsset(id(c), { defer: true })));
   });
   priv.post("/assets/:id/sync", async (c) => {
     throttle(c, "sync", 60, 10 * 60_000);
@@ -274,7 +289,7 @@ export function createApi(tenants: Tenants, auth: Auth, options: ApiOptions): Ho
   priv.post("/assets/:id/rebuild", async (c) => {
     const { ws } = c.var;
     throttle(c, "rebuild", 20, 10 * 60_000);
-    return c.json(ws.assetSummary(await ws.rebuild(id(c), { defer: true })));
+    return c.json(ws.assetSummary(await ws.rebuild(id(c), { defer: true, actor: c.var.actor })));
   });
 
   priv.get("/assets/:id/holdings", (c) => {
@@ -288,6 +303,15 @@ export function createApi(tenants: Tenants, auth: Auth, options: ApiOptions): Ho
     if (q !== undefined) page.q = q;
     if (sort !== undefined) page.sort = sort as HoldingsPage["sort"];
     return c.json(c.var.ws.holdings(id(c), asOf, paged ? page : undefined));
+  });
+  priv.get("/activity", (c) => {
+    const { asset, limit, before } = c.req.query();
+    return c.json(
+      c.var.ws.activity(asset || undefined, {
+        ...(limit ? { limit: Number(limit) } : {}),
+        ...(before ? { before: Number(before) } : {}),
+      }),
+    );
   });
   priv.get("/assets/:id/events", (c) => {
     const filter: { kind?: string; address?: string; limit?: number; before?: string } = {};
@@ -326,26 +350,52 @@ export function createApi(tenants: Tenants, auth: Auth, options: ApiOptions): Ho
           (await ws.reconcile(id(c), imported.registerId, actor)));
     return c.json({ ...imported, run }, imported.duplicate ? 200 : 201);
   });
+  priv.post("/assets/:id/registers/preview", async (c) => {
+    const input = await jsonBody<{ csv: string; asOf: string; rows?: number }>(c);
+    if (typeof input.csv !== "string" || typeof input.asOf !== "string") throw new Invalid("csv and asOf are required");
+    return c.json(c.var.ws.previewRegister(id(c), input, { ...(input.rows !== undefined ? { rows: input.rows } : {}) }));
+  });
+  priv.post("/assets/:id/journal/preview", async (c) => {
+    const input = await jsonBody<{ csv: string; mode?: "merge" | "replace"; allowPartial?: boolean; rows?: number }>(c);
+    if (typeof input.csv !== "string") throw new Invalid("csv is required");
+    return c.json(
+      c.var.ws.previewJournal(id(c), input.csv, {
+        ...(input.mode !== undefined ? { mode: input.mode } : {}),
+        ...(input.allowPartial !== undefined ? { allowPartial: input.allowPartial } : {}),
+        ...(input.rows !== undefined ? { rows: input.rows } : {}),
+      }),
+    );
+  });
+  priv.post("/assets/:id/instructions/preview", async (c) => {
+    const input = await jsonBody<{ csv: string; mode?: "merge" | "replace"; rows?: number }>(c);
+    if (typeof input.csv !== "string") throw new Invalid("csv is required");
+    return c.json(
+      c.var.ws.previewInstructions(id(c), input.csv, {
+        ...(input.mode !== undefined ? { mode: input.mode } : {}),
+        ...(input.rows !== undefined ? { rows: input.rows } : {}),
+      }),
+    );
+  });
   priv.delete("/assets/:id/registers/:registerId", (c) => {
-    c.var.ws.deleteRegister(id(c), numeric(c, "registerId"));
+    c.var.ws.deleteRegister(id(c), numeric(c, "registerId"), c.var.actor);
     return c.json({ ok: true });
   });
   priv.post("/assets/:id/journal", async (c) => {
     const input = await jsonBody<{ csv: string; mode?: "merge" | "replace"; allowPartial?: boolean }>(c);
     if (typeof input.csv !== "string") throw new Invalid("csv is required");
-    return c.json(c.var.ws.importJournal(id(c), input.csv, { mode: input.mode, allowPartial: input.allowPartial }), 201);
+    return c.json(c.var.ws.importJournal(id(c), input.csv, { mode: input.mode, allowPartial: input.allowPartial }, c.var.actor), 201);
   });
   priv.delete("/assets/:id/journal/:entryRef", (c) => {
-    c.var.ws.deleteJournalEntry(id(c), c.req.param("entryRef"));
+    c.var.ws.deleteJournalEntry(id(c), c.req.param("entryRef"), c.var.actor);
     return c.json({ ok: true });
   });
   priv.post("/assets/:id/instructions", async (c) => {
     const input = await jsonBody<{ csv: string; mode?: "merge" | "replace" }>(c);
     if (typeof input.csv !== "string") throw new Invalid("csv is required");
-    return c.json(c.var.ws.importInstructions(id(c), input.csv, { ...(input.mode !== undefined ? { mode: input.mode } : {}) }), 201);
+    return c.json(c.var.ws.importInstructions(id(c), input.csv, { ...(input.mode !== undefined ? { mode: input.mode } : {}) }, c.var.actor), 201);
   });
   priv.delete("/assets/:id/instructions/:instructionRef", (c) => {
-    c.var.ws.deleteInstruction(id(c), c.req.param("instructionRef"));
+    c.var.ws.deleteInstruction(id(c), c.req.param("instructionRef"), c.var.actor);
     return c.json({ ok: true });
   });
 
@@ -424,7 +474,7 @@ export function createApi(tenants: Tenants, auth: Auth, options: ApiOptions): Ho
       if (!member) throw new Invalid("assignee must be a member of this workspace");
       assignee = { id: member.id, label: `${member.name} <${member.email}>` };
     }
-    return c.json(ws.assignBreak(asset.id, input.scope, input.key, assignee));
+    return c.json(ws.assignBreak(asset.id, input.scope, input.key, assignee, c.var.actor));
   });
 
   priv.get("/assets/:id/notes/history", (c) => {

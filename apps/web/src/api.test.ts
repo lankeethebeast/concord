@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, UNAUTHORIZED, api } from "./api";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError, UNAUTHORIZED, api, showOrg } from "./api";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -61,5 +61,66 @@ describe("offline API failures", () => {
 
     expect(unauthorized).not.toHaveBeenCalled();
     expect(fetchMock).toHaveBeenCalledOnce();
+  });
+});
+
+describe("api request headers and init", () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    fetchMock = vi.fn().mockImplementation(async () => Response.json({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  it("sends no x-concord-org before showOrg is called", async () => {
+    showOrg(undefined);
+    await api("/overview");
+    const init = fetchMock.mock.calls[0]?.[1];
+    expect(init?.headers).not.toHaveProperty("x-concord-org");
+  });
+
+  it("sends x-concord-org after showOrg with a value", async () => {
+    showOrg("abc");
+    await api("/overview");
+    const init = fetchMock.mock.calls[0]?.[1];
+    expect(init?.headers).toHaveProperty("x-concord-org", "abc");
+  });
+
+  it("removes x-concord-org after showOrg(undefined)", async () => {
+    showOrg("abc");
+    showOrg(undefined);
+    await api("/overview");
+    const init = fetchMock.mock.calls[0]?.[1];
+    expect(init?.headers).not.toHaveProperty("x-concord-org");
+  });
+
+  it("GET without body has no content-type header", async () => {
+    await api("/overview");
+    const init = fetchMock.mock.calls[0]?.[1];
+    const headers = init?.headers as Record<string, string>;
+    expect(headers).not.toHaveProperty("content-type");
+  });
+
+  it("POST with body sets content-type to application/json", async () => {
+    await api("/assets", { body: { code: "FUND" } });
+    const init = fetchMock.mock.calls[0]?.[1];
+    const headers = init?.headers as Record<string, string>;
+    expect(headers["content-type"]).toBe("application/json");
+  });
+
+  it("defaults to POST when body is present, GET otherwise", async () => {
+    await api("/overview");
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("GET");
+
+    await api("/assets", { body: { code: "FUND" } });
+    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe("POST");
+  });
+
+  it("always sends credentials: same-origin", async () => {
+    await api("/overview");
+    expect(fetchMock.mock.calls[0]?.[1]?.credentials).toBe("same-origin");
+
+    await api("/assets", { body: {} });
+    expect(fetchMock.mock.calls[1]?.[1]?.credentials).toBe("same-origin");
   });
 });

@@ -85,43 +85,15 @@ Keeping `CONCORD_HOST=127.0.0.1` binds the HTTP server to the loopback interface
 
 ## 5. Create the `systemd` Unit File
 
-Write `/etc/systemd/system/concord.service`:
-
-```ini
-[Unit]
-Description=Concord Stellar Securities Reconciliation Service
-Documentation=https://github.com/useconcord/concord
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=concord
-Group=concord
-WorkingDirectory=/opt/concord
-EnvironmentFile=/etc/concord/concord.env
-ExecStart=/usr/bin/node /opt/concord/services/api/dist/main.js
-Restart=on-failure
-RestartSec=5
-TimeoutStopSec=15
-
-# Hardening: only /var/lib/concord is writable
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/var/lib/concord
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Enable and start the service:
+Install the hardened unit file from the repository:
 
 ```sh
+sudo install -m 644 /opt/concord/deploy/concord.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now concord.service
 ```
+
+The unit file at [`deploy/concord.service`](../../deploy/concord.service) includes a dedicated `StateDirectory`, hardened sandboxing, and a `TimeoutStopSec` aligned with the server's 8-second force-exit on SIGTERM. Its security score is documented in the file header.
 
 Verify the server is listening and `control.db` initialized cleanly (`services/api/src/api.ts#L81-L84`):
 
